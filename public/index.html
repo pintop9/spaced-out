@@ -58,6 +58,8 @@
           <div class="breadcrumbs"><span>Spaces</span><span class="crumb-slash">/</span><strong id="currentSpaceCrumb">Home</strong></div>
           <div class="topbar-actions">
             <div class="today-chip"><span class="today-spark">✳</span><span id="todayLabel">Today</span></div>
+            <button id="calendarSyncButton" class="button button-quiet calendar-sync-button" type="button"><span aria-hidden="true">▦</span> Calendar sync</button>
+            <button id="themeToggle" class="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><span aria-hidden="true">☾</span></button>
             <button class="avatar avatar-small" type="button" aria-label="Your profile">Y</button>
           </div>
         </header>
@@ -78,6 +80,10 @@
                 <button class="list-tab active" type="button" role="tab" aria-selected="true" data-type="todo"><span class="tab-icon">☑</span> To-dos <span class="tab-count" id="todoCount">0</span></button>
                 <button class="list-tab" type="button" role="tab" aria-selected="false" data-type="shopping"><span class="tab-icon">▤</span> Groceries <span class="tab-count" id="shoppingCount">0</span></button>
               </div>
+              <div class="view-switcher" role="group" aria-label="View">
+                <button class="view-button active" type="button" data-view="list">☷ <span>List</span></button>
+                <button class="view-button" type="button" data-view="calendar">▦ <span>Calendar</span></button>
+              </div>
               <button id="moreButton" class="icon-button more-button" type="button" aria-label="More options">···</button>
             </div>
 
@@ -95,7 +101,13 @@
               <button class="add-submit" type="submit">Add <span aria-hidden="true">↗</span></button>
             </form>
 
-            <div class="list-controls">
+            <div class="add-options" aria-label="Task options">
+              <label class="option-field"><span>Due date</span><input id="newDueDate" type="date" /></label>
+              <label class="option-field"><span>Repeat</span><select id="newRecurrence"><option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select></label>
+              <label class="option-field priority-option"><span>Priority</span><select id="newPriority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></label>
+            </div>
+
+            <div id="listControls" class="list-controls">
               <div id="filterTabs" class="filter-tabs" role="group" aria-label="Filter list items">
                 <button class="filter-tab active" type="button" data-filter="open">To do</button>
                 <button class="filter-tab" type="button" data-filter="all">All <span id="allCount">0</span></button>
@@ -103,6 +115,13 @@
               </div>
               <button id="clearDoneButton" class="clear-done" type="button">Clear completed</button>
             </div>
+
+            <section id="calendarView" class="calendar-view hidden" aria-label="Task calendar">
+              <div class="calendar-heading"><div><span class="list-title-kicker">UPCOMING</span><h3 id="calendarMonthLabel">December 2026</h3></div><div class="calendar-nav"><button id="previousMonth" type="button" aria-label="Previous month">←</button><button id="nextMonth" type="button" aria-label="Next month">→</button></div></div>
+              <div class="calendar-weekdays" aria-hidden="true"><span>MON</span><span>TUE</span><span>WED</span><span>THU</span><span>FRI</span><span>SAT</span><span>SUN</span></div>
+              <div id="calendarGrid" class="calendar-grid"></div>
+              <p class="calendar-footnote">Select a day to add its date to a new task.</p>
+            </section>
 
             <div id="itemList" class="item-list" aria-live="polite"></div>
             <div id="emptyState" class="empty-state hidden"><span class="empty-illustration">✳</span><strong>Nothing on the list.</strong><span>Add the first one and let it go from there.</span></div>
@@ -148,7 +167,28 @@
       </form>
     </dialog>
 
+    <dialog id="itemDialog" class="space-dialog">
+      <form id="itemEditForm">
+        <input id="editItemId" type="hidden" />
+        <div class="dialog-top"><div><p class="eyebrow">MAKE IT FIT YOUR DAY</p><h2>Edit task</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close">×</button></div>
+        <label for="editText">Task</label><input id="editText" maxlength="180" required />
+        <div class="dialog-field-grid"><div><label for="editDueDate">Due date</label><input id="editDueDate" type="date" /></div><div><label for="editPriority">Priority</label><select id="editPriority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></div></div>
+        <label for="editRecurrence">Repeat</label><select id="editRecurrence"><option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select>
+        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Save changes <span aria-hidden="true">→</span></button></div>
+      </form>
+    </dialog>
+
+    <dialog id="calendarDialog" class="space-dialog calendar-dialog">
+      <div class="dialog-top"><div><p class="eyebrow">YOUR TASKS, WHERE YOU NEED THEM</p><h2>Calendar sync</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close">×</button></div>
+      <p class="calendar-dialog-copy">Download a calendar snapshot, or subscribe to a private link so your calendar app can refresh the open tasks automatically.</p>
+      <p id="calendarFeedInfo" class="calendar-feed-info">In demo mode, you can download a snapshot. Enable shared mode and set a private calendar token to subscribe from your calendar app.</p>
+      <div id="feedLinkSection" class="feed-link-section hidden"><label for="calendarFeedUrl">Private calendar feed</label><div class="feed-link-row"><input id="calendarFeedUrl" readonly /><button id="copyFeedUrl" class="button button-primary" type="button">Copy</button></div><p class="security-note">Anyone with this link can read the open tasks in your spaces. Keep it private.</p></div>
+      <div class="calendar-dialog-actions"><button id="downloadCalendar" class="button button-primary" type="button">Download .ics <span aria-hidden="true">↓</span></button><button class="button button-quiet" type="button" data-close-dialog>Done</button></div>
+      <p class="calendar-sync-note">Calendar subscriptions are read-only; edits made in a calendar app won’t change your Spaces lists.</p>
+    </dialog>
+
     <div id="toast" class="toast" role="status"></div>
     <script src="/app.js" defer></script>
   </body>
 </html>
+

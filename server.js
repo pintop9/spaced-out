@@ -1,0 +1,624 @@
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.join(root, "public");
+const dataDir = path.resolve(root, process.env.DATA_DIR || "./data");
+const dataFile = path.join(dataDir, "lists.json");
+const maxBodyBytes = 1024 * 1024;
+
+const seededSpaces = [
+  { id: "home", name: "Home", icon: "⌂", color: "mint" },
+  { id: "weekend", name: "Weekend trip", icon: "✦", color: "peach" },
+  { id: "work", name: "Work", icon: "▤", color: "lilac" },
+];
+
+const seededItems = [
+  { id: "demo-task-1", spaceId: "home", type: "todo", text: "Plan dinners for the week", category: "Personal", dueDate: null, recurrence: "none", priority: 2, done: false, createdAt: "2026-11-30T08:15:00.000Z" },
+  { id: "demo-task-2", spaceId: "home", type: "todo", text: "Water the plants", category: "Home", dueDate: null, recurrence: "none", priority: 4, done: false, createdAt: "2026-11-30T08:30:00.000Z" },
+  { id: "demo-task-3", spaceId: "home", type: "todo", text: "Book a table for Friday", category: "Personal", dueDate: null, recurrence: "none", priority: 4, done: true, createdAt: "2026-11-29T12:00:00.000Z" },
+  { id: "demo-shop-1", spaceId: "home", type: "shopping", text: "Cherry tomatoes", category: "Produce", dueDate: null, recurrence: "none", priority: 3, done: false, createdAt: "2026-11-30T08:10:00.000Z" },
+  { id: "demo-shop-2", spaceId: "home", type: "shopping", text: "Oat milk", category: "Dairy & alternatives", dueDate: null, recurrence: "none", priority: 4, done: false, createdAt: "2026-11-30T08:20:00.000Z" },
+  { id: "demo-shop-3", spaceId: "home", type: "shopping", text: "Dish soap", category: "Household", dueDate: null, recurrence: "none", priority: 4, done: false, createdAt: "2026-11-30T08:25:00.000Z" },
+  { id: "demo-shop-4", spaceId: "weekend", type: "shopping", text: "Trail mix", category: "Snacks", dueDate: null, recurrence: "none", priority: 4, done: false, createdAt: "2026-11-29T16:10:00.000Z" },
+];
+
+const sharedMode = Boolean(process.env.APP_ACCESS_CODE && process.env.SESSION_SECRET);
+const misconfigured = Boolean(process.env.APP_ACCESS_CODE) !== Boolean(process.env.SESSION_SECRET);
+let writeQueue = Promise.resolve();
+
+function json(res, status, payload, extraHeaders = {}) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
+  res.end(JSON.stringify(payload));
+}
+
+function htmlEscape(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+}
+
+async function readJsonBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBodyBytes) throw Object.assign(new Error("Request body is too large."), { status: 413 });
+    chunks.push(chunk);
+  }
+  if (size === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("Request body must be valid JSON."), { status: 400 });
+  }
+}
+
+async function readRawBody(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBodyBytes) throw Object.assign(new Error("Request body is too large."), { status: 413 });
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+function initialStore() {
+  return { spaces: structuredClone(seededSpaces), items: structuredClone(seededItems), processedMessageIds: [] };
+}
+
+async function readStore() {
+  try {
+    return JSON.parse(await readFile(dataFile, "utf8"));
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    await mkdir(dataDir, { recursive: true });
+    const fresh = initialStore();
+    await writeFile(dataFile, JSON.stringify(fresh, null, 2), "utf8");
+    return fresh;
+  }
+}
+
+function updateStore(mutator) {
+  const operation = writeQueue.then(async () => {
+    const store = await readStore();
+    const result = await mutator(store);
+    await mkdir(dataDir, { recursive: true });
+    const tempFile = `${dataFile}.${process.pid}.tmp`;
+    await writeFile(tempFile, JSON.stringify(store, null, 2), "utf8");
+    await rename(tempFile, dataFile);
+    return result;
+  });
+  writeQueue = operation.catch(() => {});
+  return operation;
+}
+
+function sessionSignature(payload) {
+  return createHmac("sha256", process.env.SESSION_SECRET || "").update(payload).digest("base64url");
+}
+
+function hasValidSession(req) {
+  if (!sharedMode) return false;
+  const cookie = req.headers.cookie || "";
+  const token = cookie.split(";").map((part) => part.trim()).find((part) => part.startsWith("space_session="))?.slice("space_session=".length);
+  if (!token) return false;
+  const [payload, signature] = token.split(".");
+  if (!payload || !signature) return false;
+  const expected = sessionSignature(payload);
+  const actualBuffer = Buffer.from(signature);
+  const expectedBuffer = Buffer.from(expected);
+  if (actualBuffer.length !== expectedBuffer.length || !timingSafeEqual(actualBuffer, expectedBuffer)) return false;
+  try {
+    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).expiresAt > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function setSessionCookie(res, shouldClear = false) {
+  const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+  if (shouldClear) {
+    res.setHeader("Set-Cookie", `space_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
+    return;
+  }
+  const payload = Buffer.from(JSON.stringify({ expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 })).toString("base64url");
+  const signature = sessionSignature(payload);
+  res.setHeader("Set-Cookie", `space_session=${payload}.${signature}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${secure}`);
+}
+
+function ensureSharedMode(res) {
+  if (misconfigured) {
+    json(res, 503, { error: "Set both APP_ACCESS_CODE and SESSION_SECRET to enable shared mode." });
+    return false;
+  }
+  if (!sharedMode) {
+    json(res, 404, { error: "Shared mode is not enabled." });
+    return false;
+  }
+  return true;
+}
+
+function ensureAuthenticated(req, res) {
+  if (!ensureSharedMode(res)) return false;
+  if (!hasValidSession(req)) {
+    json(res, 401, { error: "Sign in with the shared access code to continue." });
+    return false;
+  }
+  return true;
+}
+
+function verifyMetaSignature(rawBody, signatureHeader) {
+  if (!process.env.WHATSAPP_APP_SECRET || !signatureHeader?.startsWith("sha256=")) return false;
+  const expected = createHmac("sha256", process.env.WHATSAPP_APP_SECRET).update(rawBody).digest();
+  const providedHex = signatureHeader.slice("sha256=".length);
+  if (!/^[a-f\d]{64}$/i.test(providedHex)) return false;
+  const provided = Buffer.from(providedHex, "hex");
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
+function normalizePhone(phone) {
+  return String(phone || "").replace(/\D/g, "");
+}
+
+function validDateOnly(value) {
+  if (value === null || value === undefined || value === "") return true;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value))) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+}
+
+function nextDueDate(dateValue, recurrence) {
+  const date = new Date(`${dateValue || new Date().toISOString().slice(0, 10)}T00:00:00.000Z`);
+  if (recurrence === "daily") date.setUTCDate(date.getUTCDate() + 1);
+  if (recurrence === "weekdays") {
+    do { date.setUTCDate(date.getUTCDate() + 1); } while ([0, 6].includes(date.getUTCDay()));
+  }
+  if (recurrence === "weekly") date.setUTCDate(date.getUTCDate() + 7);
+  if (recurrence === "monthly") {
+    const day = date.getUTCDate();
+    date.setUTCDate(1);
+    date.setUTCMonth(date.getUTCMonth() + 1);
+    const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+    date.setUTCDate(Math.min(day, lastDay));
+  }
+  return date.toISOString().slice(0, 10);
+}
+
+function sameSecret(candidate, expected) {
+  if (!candidate || !expected || String(expected).length < 32) return false;
+  const left = Buffer.from(String(candidate));
+  const right = Buffer.from(String(expected));
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function escapeIcs(value) {
+  return String(value || "").replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
+}
+
+function foldIcsLine(line) {
+  const chunks = [];
+  let current = "";
+  for (const character of line) {
+    if (Buffer.byteLength(current + character, "utf8") > 73) {
+      chunks.push(current);
+      current = ` ${character}`;
+    } else current += character;
+  }
+  chunks.push(current);
+  return chunks.join("\r\n");
+}
+
+function calendarContents(store) {
+  const spaces = new Map(store.spaces.map((space) => [space.id, space.name]));
+  const now = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const events = store.items.filter((item) => !item.done && item.dueDate).map((item) => {
+    const description = `${spaces.get(item.spaceId) || "Space"} · ${item.type === "shopping" ? "Groceries" : "To-do"} · Priority ${item.priority || 4}`;
+    const start = item.dueDate.replace(/-/g, "");
+    const endDate = new Date(`${item.dueDate}T00:00:00.000Z`);
+    endDate.setUTCDate(endDate.getUTCDate() + 1);
+    const end = endDate.toISOString().slice(0, 10).replace(/-/g, "");
+    const lines = [
+      "BEGIN:VEVENT",
+      `UID:${escapeIcs(item.id)}@spaces-list`,
+      `DTSTAMP:${now}`,
+      `DTSTART;VALUE=DATE:${start}`,
+      `DTEND;VALUE=DATE:${end}`,
+      `SUMMARY:${escapeIcs(item.text)}`,
+      `DESCRIPTION:${escapeIcs(description)}`,
+      `CATEGORIES:${item.type === "shopping" ? "Groceries" : "To-do"}`,
+    ];
+    if (item.recurrence === "daily") lines.push("RRULE:FREQ=DAILY");
+    if (item.recurrence === "weekdays") lines.push("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
+    if (item.recurrence === "weekly") lines.push("RRULE:FREQ=WEEKLY");
+    if (item.recurrence === "monthly") lines.push("RRULE:FREQ=MONTHLY");
+    lines.push("END:VEVENT");
+    return lines;
+  });
+  return [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Spaces//Shared Lists//EN", "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH", "X-WR-CALNAME:Spaces tasks", ...events.flat(), "END:VCALENDAR", "",
+  ].map(foldIcsLine).join("\r\n");
+}
+
+function allowedPhoneNumbers() {
+  return new Set((process.env.WHATSAPP_ALLOWED_NUMBERS || "").split(",").map(normalizePhone).filter(Boolean));
+}
+
+function spaceForPhone(phone) {
+  const mapping = new Map((process.env.WHATSAPP_SPACE_BY_PHONE || "").split(",").map((pair) => {
+    const [number, spaceId] = pair.split(":");
+    return [normalizePhone(number), spaceId?.trim()];
+  }).filter(([number, spaceId]) => number && spaceId));
+  return mapping.get(normalizePhone(phone)) || process.env.WHATSAPP_DEFAULT_SPACE_ID || "home";
+}
+
+function openItems(store, spaceId, type) {
+  return store.items.filter((item) => item.spaceId === spaceId && item.type === type && !item.done)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+function listReply(store, spaceId, type) {
+  const items = openItems(store, spaceId, type);
+  const label = type === "shopping" ? "Groceries" : "To-dos";
+  if (!items.length) return `${label}: all clear ✨`;
+  return `${label}\n${items.slice(0, 20).map((item, index) => `${index + 1}. ${item.text}`).join("\n")}${items.length > 20 ? "\n…and more in the app" : ""}`;
+}
+
+function runWhatsAppCommand(store, phone, text) {
+  if (!sharedMode) return "The shared list server is not configured yet. Ask the list owner to finish setup.";
+  const spaceId = spaceForPhone(phone);
+  const command = String(text || "").trim();
+  const lower = command.toLowerCase();
+  const help = "Try: todo · shop · add <task> · shop add <item> · done <number> · shop done <number> · help";
+  if (!store.spaces.some((space) => space.id === spaceId)) return `I couldn't find the space “${spaceId}”. Check WHATSAPP_SPACE_BY_PHONE.`;
+
+  if (lower === "help" || lower === "hi" || lower === "hello") return help;
+  if (lower === "todo" || lower === "todos" || lower === "list" || lower === "list todo") return listReply(store, spaceId, "todo");
+  if (lower === "shop" || lower === "grocery" || lower === "groceries" || lower === "list shop") return listReply(store, spaceId, "shopping");
+
+  const type = /^(shop|shopping|grocery|groceries)\b/i.test(command) || /^buy\s/i.test(command) ? "shopping" : "todo";
+  const addMatch = command.match(/^(?:(?:todo|shop|shopping|grocery|groceries)\s+)?add\s+(.+)$/i)
+    || command.match(/^buy\s+(.+)$/i);
+  if (addMatch) {
+    const itemText = addMatch[1].trim();
+    if (!itemText) return "Tell me what to add. Example: shop add oat milk";
+    store.items.push({ id: randomUUID(), spaceId, type, text: itemText.slice(0, 180), category: type === "shopping" ? "Other" : "From WhatsApp", done: false, createdAt: new Date().toISOString() });
+    return `Added to ${type === "shopping" ? "groceries" : "to-dos"}: ${itemText}`;
+  }
+
+  const doneMatch = command.match(/^(?:(?:todo|shop|shopping|grocery|groceries)\s+)?(?:done|check|complete)\s+#?(\d+)$/i);
+  if (doneMatch) {
+    const index = Number(doneMatch[1]) - 1;
+    const items = openItems(store, spaceId, type);
+    const selected = items[index];
+    if (!selected) return `I couldn't find open item ${index + 1}. Send “todo” or “shop” to see the current numbers.`;
+    selected.done = true;
+    selected.completedAt = new Date().toISOString();
+    return `Done: ${selected.text} ✓`;
+  }
+
+  const removeMatch = command.match(/^(?:(?:todo|shop|shopping|grocery|groceries)\s+)?remove\s+#?(\d+)$/i);
+  if (removeMatch) {
+    const index = Number(removeMatch[1]) - 1;
+    const items = openItems(store, spaceId, type);
+    const selected = items[index];
+    if (!selected) return `I couldn't find open item ${index + 1}. Send “todo” or “shop” to see the current numbers.`;
+    store.items = store.items.filter((item) => item.id !== selected.id);
+    return `Removed: ${selected.text}`;
+  }
+
+  return `I didn't recognize that command. ${help}`;
+}
+
+async function sendWhatsAppMessage(to, body) {
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  if (!token || !phoneNumberId) {
+    console.info("WhatsApp reply skipped: set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID.");
+    return;
+  }
+  const version = process.env.WHATSAPP_API_VERSION || "v27.0";
+  const response = await fetch(`https://graph.facebook.com/${version}/${phoneNumberId}/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", to, type: "text", text: { body } }),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`WhatsApp send failed (${response.status}): ${detail.slice(0, 500)}`);
+  }
+}
+
+async function handleWhatsAppWebhook(req, res, url) {
+  if (req.method === "GET") {
+    const mode = url.searchParams.get("hub.mode");
+    const token = url.searchParams.get("hub.verify_token");
+    const challenge = url.searchParams.get("hub.challenge");
+    if (mode === "subscribe" && token && token === process.env.WHATSAPP_VERIFY_TOKEN && challenge) {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(challenge);
+      return;
+    }
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+  if (req.method !== "POST") {
+    res.writeHead(405, { allow: "GET, POST" });
+    res.end("Method not allowed");
+    return;
+  }
+  const rawBody = await readRawBody(req);
+  if (!verifyMetaSignature(rawBody, req.headers["x-hub-signature-256"])) {
+    res.writeHead(401);
+    res.end("Invalid webhook signature");
+    return;
+  }
+  let payload;
+  try {
+    payload = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    res.writeHead(400);
+    res.end("Invalid JSON");
+    return;
+  }
+  const incoming = [];
+  for (const entry of payload.entry || []) {
+    for (const change of entry.changes || []) {
+      for (const message of change.value?.messages || []) {
+        const phone = normalizePhone(message.from);
+        const text = message.type === "text" ? message.text?.body : "";
+        if (phone && text) incoming.push({ id: message.id || "", phone, text });
+      }
+    }
+  }
+
+  // Acknowledge promptly; Meta retries failed deliveries, so message IDs are deduplicated.
+  res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify({ received: incoming.length }));
+
+  for (const message of incoming) {
+    if (!allowedPhoneNumbers().has(message.phone)) {
+      console.info(`Ignored WhatsApp message from a number outside the allowlist (${message.phone.slice(-4)}).`);
+      continue;
+    }
+    try {
+      const result = await updateStore((store) => {
+        if (message.id && store.processedMessageIds.includes(message.id)) return { duplicate: true };
+        const reply = runWhatsAppCommand(store, message.phone, message.text);
+        if (message.id) {
+          store.processedMessageIds.push(message.id);
+          store.processedMessageIds = store.processedMessageIds.slice(-1000);
+        }
+        return { reply };
+      });
+      if (result.duplicate) continue;
+      await sendWhatsAppMessage(message.phone, result.reply);
+    } catch (error) {
+      console.error("WhatsApp message processing failed:", error.message);
+    }
+  }
+}
+
+async function apiRoute(req, res, url) {
+  const pathname = url.pathname;
+
+  if (pathname === "/api/config" && req.method === "GET") {
+    json(res, 200, {
+      mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
+      whatsappConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_ALLOWED_NUMBERS),
+      calendarFeedEnabled: Boolean(sharedMode && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
+    });
+    return;
+  }
+
+  if (pathname === "/api/session" && req.method === "GET") {
+    json(res, 200, { mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo", authenticated: !sharedMode || hasValidSession(req) });
+    return;
+  }
+  if (pathname === "/api/session" && req.method === "POST") {
+    if (!ensureSharedMode(res)) return;
+    const body = await readJsonBody(req);
+    const expected = Buffer.from(process.env.APP_ACCESS_CODE || "");
+    const actual = Buffer.from(String(body.code || ""));
+    const valid = actual.length === expected.length && timingSafeEqual(actual, expected);
+    if (!valid) {
+      json(res, 401, { error: "That access code didn't match." });
+      return;
+    }
+    setSessionCookie(res);
+    json(res, 200, { authenticated: true });
+    return;
+  }
+  if (pathname === "/api/session" && req.method === "DELETE") {
+    setSessionCookie(res, true);
+    json(res, 200, { authenticated: false });
+    return;
+  }
+
+  if (pathname === "/api/whatsapp") {
+    await handleWhatsAppWebhook(req, res, url);
+    return;
+  }
+
+  if (pathname === "/api/calendar.ics" && req.method === "GET") {
+    const isFeedRequest = sharedMode && sameSecret(url.searchParams.get("token"), process.env.CALENDAR_FEED_TOKEN);
+    if (!isFeedRequest && !ensureAuthenticated(req, res)) return;
+    const store = await readStore();
+    const headers = {
+      "content-type": "text/calendar; charset=utf-8",
+      "cache-control": "private, no-cache",
+      "x-content-type-options": "nosniff",
+    };
+    if (!isFeedRequest || url.searchParams.get("download") === "1") headers["content-disposition"] = 'attachment; filename="spaces-tasks.ics"';
+    res.writeHead(200, headers);
+    res.end(calendarContents(store));
+    return;
+  }
+
+  if (pathname.startsWith("/api/")) {
+    if (!ensureAuthenticated(req, res)) return;
+    if (pathname === "/api/spaces" && req.method === "GET") {
+      const store = await readStore();
+      json(res, 200, { spaces: store.spaces });
+      return;
+    }
+    if (pathname === "/api/spaces" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const name = String(body.name || "").trim().slice(0, 40);
+      if (!name) return json(res, 400, { error: "A space name is required." });
+      const space = await updateStore((store) => {
+        const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac" };
+        store.spaces.push(created);
+        return created;
+      });
+      json(res, 201, { space });
+      return;
+    }
+    if (pathname === "/api/calendar-feed" && req.method === "GET") {
+      const token = process.env.CALENDAR_FEED_TOKEN;
+      if (!token || token.length < 32) return json(res, 409, { error: "Set CALENDAR_FEED_TOKEN to a random value of at least 32 characters to enable a calendar subscription link." });
+      const baseUrl = String(process.env.PUBLIC_APP_URL || `${req.headers["x-forwarded-proto"] || "http"}://${req.headers.host || "localhost"}`).replace(/\/$/, "");
+      json(res, 200, { url: `${baseUrl}/api/calendar.ics?token=${encodeURIComponent(token)}` });
+      return;
+    }
+    if (pathname === "/api/items" && req.method === "GET") {
+      const spaceId = url.searchParams.get("spaceId");
+      if (!spaceId) return json(res, 400, { error: "spaceId is required." });
+      const store = await readStore();
+      json(res, 200, { items: store.items.filter((item) => item.spaceId === spaceId) });
+      return;
+    }
+    if (pathname === "/api/items" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const text = String(body.text || "").trim().slice(0, 180);
+      if (!text || !["todo", "shopping"].includes(body.type)) return json(res, 400, { error: "A valid item and list type are required." });
+      const dueDate = body.dueDate || null;
+      const recurrence = ["daily", "weekdays", "weekly", "monthly"].includes(body.recurrence) ? body.recurrence : "none";
+      const priority = [1, 2, 3, 4].includes(Number(body.priority)) ? Number(body.priority) : 4;
+      if (!validDateOnly(dueDate)) return json(res, 400, { error: "dueDate must be a valid YYYY-MM-DD date." });
+      const item = await updateStore((store) => {
+        if (!store.spaces.some((space) => space.id === body.spaceId)) throw Object.assign(new Error("Space not found."), { status: 404 });
+        const id = randomUUID();
+        const created = { id, spaceId: body.spaceId, type: body.type, text, category: String(body.category || "Other").slice(0, 32), done: false, dueDate, recurrence, priority, seriesId: recurrence === "none" ? null : id, createdAt: new Date().toISOString() };
+        store.items.push(created);
+        return created;
+      });
+      json(res, 201, { item });
+      return;
+    }
+    const itemMatch = pathname.match(/^\/api\/items\/([\w-]+)$/);
+    if (itemMatch && req.method === "PATCH") {
+      const body = await readJsonBody(req);
+      const itemId = itemMatch[1];
+      if (body.done !== undefined && typeof body.done !== "boolean") return json(res, 400, { error: "done must be true or false." });
+      if (body.dueDate !== undefined && !validDateOnly(body.dueDate)) return json(res, 400, { error: "dueDate must be a valid YYYY-MM-DD date." });
+      const itemResult = await updateStore((store) => {
+        const found = store.items.find((candidate) => candidate.id === itemId);
+        if (!found) return null;
+        if (Object.hasOwn(body, "text")) {
+          const text = String(body.text || "").trim().slice(0, 180);
+          if (text) found.text = text;
+        }
+        if (Object.hasOwn(body, "dueDate")) found.dueDate = body.dueDate || null;
+        if (Object.hasOwn(body, "recurrence")) found.recurrence = ["daily", "weekdays", "weekly", "monthly"].includes(body.recurrence) ? body.recurrence : "none";
+        if (Object.hasOwn(body, "priority")) found.priority = [1, 2, 3, 4].includes(Number(body.priority)) ? Number(body.priority) : 4;
+        if (Object.hasOwn(body, "done")) {
+          const now = new Date().toISOString();
+          if (body.done && !found.done) {
+            found.done = true;
+            found.completedAt = now;
+            if (found.recurrence && found.recurrence !== "none") {
+              const seriesId = found.seriesId || found.id;
+              found.seriesId = seriesId;
+              const nextDue = nextDueDate(found.dueDate, found.recurrence);
+              const next = { ...found, id: randomUUID(), dueDate: nextDue, done: false, completedAt: undefined, sourceCompletionId: found.id, seriesId, createdAt: now };
+              store.items.push(next);
+              found._nextItemId = next.id;
+            }
+          } else if (!body.done && found.done) {
+            found.done = false;
+            delete found.completedAt;
+            const successor = store.items.find((candidate) => candidate.sourceCompletionId === found.id && !candidate.done);
+            if (successor) store.items = store.items.filter((candidate) => candidate.id !== successor.id);
+          }
+        }
+        const result = { item: { ...found }, nextItem: null };
+        if (found._nextItemId) {
+          result.nextItem = store.items.find((candidate) => candidate.id === found._nextItemId) || null;
+          delete found._nextItemId;
+          delete result.item._nextItemId;
+        }
+        return result;
+      });
+      if (!itemResult) return json(res, 404, { error: "Item not found." });
+      json(res, 200, itemResult);
+      return;
+    }
+    if (itemMatch && req.method === "DELETE") {
+      const deleted = await updateStore((store) => {
+        const originalLength = store.items.length;
+        store.items = store.items.filter((item) => item.id !== itemMatch[1]);
+        return store.items.length !== originalLength;
+      });
+      if (!deleted) return json(res, 404, { error: "Item not found." });
+      json(res, 200, { deleted: true });
+      return;
+    }
+    json(res, 404, { error: "API route not found." });
+    return;
+  }
+
+  await staticFile(req, res, pathname);
+}
+
+async function staticFile(req, res, pathname) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, { allow: "GET, HEAD" });
+    res.end("Method not allowed");
+    return;
+  }
+  const requestedPath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
+  const filename = path.resolve(publicDir, `.${requestedPath}`);
+  if (!filename.startsWith(`${publicDir}${path.sep}`) && filename !== path.join(publicDir, "index.html")) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+  try {
+    const body = await readFile(filename);
+    const contentTypes = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml" };
+    res.writeHead(200, { "content-type": contentTypes[path.extname(filename)] || "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-cache" });
+    res.end(req.method === "HEAD" ? undefined : body);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      res.writeHead(404);
+      res.end("Not found");
+      return;
+    }
+    throw error;
+  }
+}
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    if (url.pathname.startsWith("/api/")) await apiRoute(req, res, url);
+    else await staticFile(req, res, url.pathname);
+  } catch (error) {
+    if (res.headersSent) return;
+    json(res, error.status || 500, { error: error.status ? error.message : "Something went wrong." });
+    if (!error.status) console.error(error);
+  }
+});
+
+const port = Number(process.env.PORT || 3000);
+server.listen(port, () => {
+  console.info(`Spaces is running at http://localhost:${port}`);
+  if (misconfigured) console.warn("Shared mode needs both APP_ACCESS_CODE and SESSION_SECRET.");
+  if (!sharedMode) console.info("Demo mode is active. Add APP_ACCESS_CODE and SESSION_SECRET for shared server storage.");
+});
+

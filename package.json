@@ -1,0 +1,15 @@
+{
+  "name": "spaces-list",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shared to-do, shopping, and grocery lists with a WhatsApp Cloud API webhook.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
+
