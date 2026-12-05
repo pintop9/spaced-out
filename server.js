@@ -284,7 +284,8 @@ function runTelegramCommand(store, chatId, text) {
   if (!spaceId) return "This chat is not connected yet. Ask the list owner to add your chat ID to TELEGRAM_SPACE_BY_CHAT.";
   const space = store.spaces.find((candidate) => candidate.id === spaceId);
   if (!space || (space.expiresAt && Date.parse(space.expiresAt) <= Date.now())) return "That space is no longer active. Ask the list owner to update TELEGRAM_SPACE_BY_CHAT.";
-  const command = String(text || "").trim().replace(/^\/[a-z_]+(?:@\w+)?\s*/i, "");
+  const incomingCommand = String(text || "").trim();
+  const command = /^\/start(?:@\w+)?$/i.test(incomingCommand) ? "help" : incomingCommand.replace(/^\/[a-z_]+(?:@\w+)?\s*/i, "");
   const lower = command.toLowerCase();
   const help = "Commands: todo · shop · add <task> · shop add <item> · done <number> · shop done <number> · help";
   if (["help", "/start", "hi", "hello"].includes(lower)) return `Spaces · ${space.name}\n${help}`;
