@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f5f4ef" />
+    <meta name="description" content="Keep the small things moving together." />
+    <title>Spaces — shared lists</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="loginScreen" class="login-screen hidden">
+      <div class="login-card">
+        <div class="brand-mark brand-mark-large">S</div>
+        <p class="eyebrow">YOUR SHARED SPACE</p>
+        <h1>Good to have you here.</h1>
+        <p class="muted">Enter the shared access code to open your lists.</p>
+        <form id="loginForm" class="login-form">
+          <label for="accessCode">Access code</label>
+          <input id="accessCode" name="code" type="password" autocomplete="current-password" placeholder="Enter your code" required />
+          <button class="button button-primary" type="submit">Open Spaces <span aria-hidden="true">→</span></button>
+          <p id="loginError" class="form-error" role="alert"></p>
+        </form>
+      </div>
+      <div class="login-note">A little more organized, together.</div>
+    </div>
+
+    <div id="appShell" class="app-shell hidden">
+      <aside class="sidebar">
+        <div class="brand-row">
+          <div class="brand-mark">S</div>
+          <div><div class="brand-name">spaces</div><div class="brand-caption">life, in sync</div></div>
+          <button class="icon-button sidebar-toggle" type="button" aria-label="Toggle sidebar">☰</button>
+        </div>
+
+        <div class="workspace-label">YOUR SPACES <span id="spaceCount">0</span></div>
+        <nav id="spaceNav" class="space-nav" aria-label="Spaces"></nav>
+        <button id="addSpaceButton" class="add-space-button" type="button"><span>＋</span> Add a space</button>
+
+        <div class="sidebar-bottom">
+          <div class="sync-card">
+            <div class="sync-icon">↗</div>
+            <div class="sync-copy"><strong>WhatsApp</strong><span id="whatsappStatus">Ready to connect</span></div>
+            <span id="whatsappDot" class="status-dot"></span>
+          </div>
+          <button id="signOutButton" class="signout-button hidden" type="button">Sign out</button>
+          <div class="profile-row">
+            <div class="avatar">Y</div>
+            <div class="profile-copy"><strong>Your household</strong><span id="storageMode">Private demo</span></div>
+            <span class="more-dots">···</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumbs"><span>Spaces</span><span class="crumb-slash">/</span><strong id="currentSpaceCrumb">Home</strong></div>
+          <div class="topbar-actions">
+            <div class="today-chip"><span class="today-spark">✳</span><span id="todayLabel">Today</span></div>
+            <button class="avatar avatar-small" type="button" aria-label="Your profile">Y</button>
+          </div>
+        </header>
+
+        <section class="welcome-row">
+          <div>
+            <p class="eyebrow" id="dateLabel">MONDAY, NOVEMBER 30</p>
+            <h1>Make room for <span>what matters.</span></h1>
+            <p class="welcome-subtitle">One little list at a time. Everything in its place.</p>
+          </div>
+          <div class="welcome-decoration" aria-hidden="true"><span class="deco-sun">✳</span><span class="deco-orbit orbit-one"></span><span class="deco-orbit orbit-two"></span></div>
+        </section>
+
+        <div class="content-grid">
+          <section class="list-panel" aria-labelledby="listTitle">
+            <div class="panel-topline">
+              <div class="list-switcher" role="tablist" aria-label="List type">
+                <button class="list-tab active" type="button" role="tab" aria-selected="true" data-type="todo"><span class="tab-icon">☑</span> To-dos <span class="tab-count" id="todoCount">0</span></button>
+                <button class="list-tab" type="button" role="tab" aria-selected="false" data-type="shopping"><span class="tab-icon">▤</span> Groceries <span class="tab-count" id="shoppingCount">0</span></button>
+              </div>
+              <button id="moreButton" class="icon-button more-button" type="button" aria-label="More options">···</button>
+            </div>
+
+            <div class="list-heading-row">
+              <div><div class="list-title-kicker" id="listKicker">YOUR DAY, GENTLY ORGANIZED</div><h2 id="listTitle">A few things to do</h2></div>
+              <div class="progress-ring" id="progressRing"><span id="progressPercent">0%</span></div>
+            </div>
+
+            <form id="addItemForm" class="add-item-form">
+              <span class="add-plus" aria-hidden="true">＋</span>
+              <input id="newItemText" type="text" maxlength="180" autocomplete="off" placeholder="Add a task…" aria-label="New list item" required />
+              <select id="categorySelect" class="category-select" aria-label="Grocery category">
+                <option>Produce</option><option>Dairy &amp; alternatives</option><option>Pantry</option><option>Snacks</option><option>Household</option><option>Other</option>
+              </select>
+              <button class="add-submit" type="submit">Add <span aria-hidden="true">↗</span></button>
+            </form>
+
+            <div class="list-controls">
+              <div id="filterTabs" class="filter-tabs" role="group" aria-label="Filter list items">
+                <button class="filter-tab active" type="button" data-filter="open">To do</button>
+                <button class="filter-tab" type="button" data-filter="all">All <span id="allCount">0</span></button>
+                <button class="filter-tab" type="button" data-filter="done">Done</button>
+              </div>
+              <button id="clearDoneButton" class="clear-done" type="button">Clear completed</button>
+            </div>
+
+            <div id="itemList" class="item-list" aria-live="polite"></div>
+            <div id="emptyState" class="empty-state hidden"><span class="empty-illustration">✳</span><strong>Nothing on the list.</strong><span>Add the first one and let it go from there.</span></div>
+            <div class="list-footer"><span><span class="footer-check">✓</span> A little progress is still progress.</span><span id="remainingLabel">0 items left</span></div>
+          </section>
+
+          <aside class="right-rail">
+            <div class="tip-card">
+              <div class="tip-header"><span class="tip-spark">✦</span><span>THE LITTLE THINGS</span></div>
+              <h3>Small steps<br />add up.</h3>
+              <p>Keep the list light. You can always add more as life happens.</p>
+              <div class="tip-doodle" aria-hidden="true">↗</div>
+            </div>
+
+            <div class="rail-card space-summary-card">
+              <div class="rail-title-row"><span class="rail-icon">⌂</span><span>IN THIS SPACE</span></div>
+              <div class="space-summary"><strong id="summarySpaceName">Home</strong><span id="summarySpaceCounts">0 to-dos · 0 groceries</span></div>
+              <div class="summary-divider"></div>
+              <div class="shared-with"><div class="avatar-stack"><span class="mini-avatar mini-a">Y</span><span class="mini-avatar mini-b">+</span></div><span>Shared with your people</span></div>
+            </div>
+
+            <div class="whatsapp-card">
+              <div class="wa-top"><span class="wa-logo">◉</span><span class="wa-pill">OPTIONAL INTEGRATION</span></div>
+              <h3>List it from<br />WhatsApp.</h3>
+              <p>Send a message to add a task or check off groceries on the go.</p>
+              <div class="wa-command"><span>Try</span><code>shop add oat milk</code></div>
+              <a href="https://developers.facebook.com/docs/whatsapp/cloud-api/" target="_blank" rel="noreferrer">How to connect <span aria-hidden="true">↗</span></a>
+            </div>
+          </aside>
+        </div>
+        <footer class="page-footer"><span>Made for the everyday bits.</span><span><span class="footer-leaf">✿</span> Take a breath. You're right on time.</span></footer>
+      </main>
+    </div>
+
+    <dialog id="spaceDialog" class="space-dialog">
+      <form id="spaceForm" method="dialog">
+        <div class="dialog-top"><div><p class="eyebrow">MAKE A LITTLE ROOM</p><h2>Add a space</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close">×</button></div>
+        <label for="spaceName">Space name</label>
+        <input id="spaceName" name="name" maxlength="40" placeholder="e.g. Family, Cabin, Studio" required />
+        <label for="spaceIcon">Choose a symbol</label>
+        <select id="spaceIcon" name="icon"><option>⌂</option><option>✦</option><option>♡</option><option>✿</option><option>▤</option><option>☀</option></select>
+        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Create space <span aria-hidden="true">→</span></button></div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
