@@ -36,13 +36,14 @@
 
         <div class="workspace-label">YOUR SPACES <span id="spaceCount">0</span></div>
         <nav id="spaceNav" class="space-nav" aria-label="Spaces"></nav>
-        <button id="addSpaceButton" class="add-space-button" type="button"><span>＋</span> Add a space</button>
+        <button id="addSpaceButton" class="add-space-button" type="button"><span>＋</span> Add a tab</button>
+        <button id="archivedTabsButton" class="archived-tabs-button" type="button" aria-expanded="false"><span>◷</span><span id="archivedTabsLabel">Past day tabs</span><span id="archivedTabsCount" class="archived-count">0</span></button>
 
         <div class="sidebar-bottom">
           <div class="sync-card">
             <div class="sync-icon">↗</div>
-            <div class="sync-copy"><strong>WhatsApp</strong><span id="whatsappStatus">Ready to connect</span></div>
-            <span id="whatsappDot" class="status-dot"></span>
+            <div class="sync-copy"><strong>Telegram bot</strong><span id="telegramStatus">Ready to connect</span></div>
+            <span id="telegramDot" class="status-dot"></span>
           </div>
           <button id="signOutButton" class="signout-button hidden" type="button">Sign out</button>
           <div class="profile-row">
@@ -144,11 +145,11 @@
             </div>
 
             <div class="whatsapp-card">
-              <div class="wa-top"><span class="wa-logo">◉</span><span class="wa-pill">OPTIONAL INTEGRATION</span></div>
-              <h3>List it from<br />WhatsApp.</h3>
-              <p>Send a message to add a task or check off groceries on the go.</p>
+              <div class="wa-top"><span class="wa-logo">✈</span><span class="wa-pill">OPTIONAL INTEGRATION</span></div>
+              <h3>List it from<br />Telegram.</h3>
+              <p>Message your bot to add tasks, check groceries, and get updates when a list changes.</p>
               <div class="wa-command"><span>Try</span><code>shop add oat milk</code></div>
-              <a href="https://developers.facebook.com/docs/whatsapp/cloud-api/" target="_blank" rel="noreferrer">How to connect <span aria-hidden="true">↗</span></a>
+              <a href="https://core.telegram.org/bots" target="_blank" rel="noreferrer">How to connect <span aria-hidden="true">↗</span></a>
             </div>
           </aside>
         </div>
@@ -158,12 +159,15 @@
 
     <dialog id="spaceDialog" class="space-dialog">
       <form id="spaceForm" method="dialog">
-        <div class="dialog-top"><div><p class="eyebrow">MAKE A LITTLE ROOM</p><h2>Add a space</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close">×</button></div>
-        <label for="spaceName">Space name</label>
+        <div class="dialog-top"><div><p class="eyebrow">MAKE A LITTLE ROOM</p><h2>Add a tab</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close">×</button></div>
+        <label for="spaceName">Tab name</label>
         <input id="spaceName" name="name" maxlength="40" placeholder="e.g. Family, Cabin, Studio" required />
         <label for="spaceIcon">Choose a symbol</label>
         <select id="spaceIcon" name="icon"><option>⌂</option><option>✦</option><option>♡</option><option>✿</option><option>▤</option><option>☀</option></select>
-        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Create space <span aria-hidden="true">→</span></button></div>
+        <label for="spaceLifetime">Keep this tab</label>
+        <select id="spaceLifetime" name="lifetime"><option value="permanent">Until I remove it</option><option value="today">For today only</option></select>
+        <p class="temporary-tab-note">Today-only tabs move to Past day tabs at midnight. Their lists stay saved and can be restored.</p>
+        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Create tab <span aria-hidden="true">→</span></button></div>
       </form>
     </dialog>
 

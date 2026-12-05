@@ -255,6 +255,76 @@ function spaceForPhone(phone) {
   return mapping.get(normalizePhone(phone)) || process.env.WHATSAPP_DEFAULT_SPACE_ID || "home";
 }
 
+function telegramSpacesByChat() {
+  return new Map((process.env.TELEGRAM_SPACE_BY_CHAT || "").split(",").map((pair) => {
+    const [chatId, spaceId] = pair.split(":");
+    return [String(chatId || "").trim(), spaceId?.trim()];
+  }).filter(([chatId, spaceId]) => chatId && spaceId));
+}
+
+async function sendTelegramMessage(chatId, text) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) return;
+  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text: String(text).slice(0, 4000) }),
+  });
+  if (!response.ok) throw new Error(`Telegram send failed (${response.status}): ${(await response.text()).slice(0, 500)}`);
+}
+
+function notifyTelegramSpace(spaceId, text) {
+  if (!process.env.TELEGRAM_BOT_TOKEN) return;
+  for (const [chatId, mappedSpace] of telegramSpacesByChat()) {
+    if (mappedSpace === spaceId) sendTelegramMessage(chatId, text).catch((error) => console.error("Telegram notification failed:", error.message));
+  }
+}
+
+function runTelegramCommand(store, chatId, text) {
+  const spaceId = telegramSpacesByChat().get(String(chatId));
+  if (!spaceId) return "This chat is not connected yet. Ask the list owner to add your chat ID to TELEGRAM_SPACE_BY_CHAT.";
+  const space = store.spaces.find((candidate) => candidate.id === spaceId);
+  if (!space || (space.expiresAt && Date.parse(space.expiresAt) <= Date.now())) return "That space is no longer active. Ask the list owner to update TELEGRAM_SPACE_BY_CHAT.";
+  const command = String(text || "").trim().replace(/^\/[a-z_]+(?:@\w+)?\s*/i, "");
+  const lower = command.toLowerCase();
+  const help = "Commands: todo · shop · add <task> · shop add <item> · done <number> · shop done <number> · help";
+  if (["help", "/start", "hi", "hello"].includes(lower)) return `Spaces · ${space.name}\n${help}`;
+  if (["todo", "todos", "list", "list todo"].includes(lower)) return listReply(store, spaceId, "todo");
+  if (["shop", "grocery", "groceries", "list shop"].includes(lower)) return listReply(store, spaceId, "shopping");
+  const type = /^(shop|shopping|grocery|groceries)\b/i.test(command) || /^buy\s/i.test(command) ? "shopping" : "todo";
+  const addMatch = command.match(/^(?:(?:todo|shop|shopping|grocery|groceries)\s+)?add\s+(.+)$/i) || command.match(/^buy\s+(.+)$/i);
+  if (addMatch) {
+    const itemText = addMatch[1].trim().slice(0, 180);
+    const item = { id: randomUUID(), spaceId, type, text: itemText, category: type === "shopping" ? "Other" : "From Telegram", dueDate: null, recurrence: "none", priority: 4, done: false, createdAt: new Date().toISOString() };
+    store.items.push(item);
+    return `Added to ${type === "shopping" ? "groceries" : "to-dos"}: ${itemText}`;
+  }
+  const doneMatch = command.match(/^(?:(?:todo|shop|shopping|grocery|groceries)\s+)?(?:done|check|complete)\s+#?(\d+)$/i);
+  if (doneMatch) {
+    const index = Number(doneMatch[1]) - 1;
+    const selected = openItems(store, spaceId, type)[index];
+    if (!selected) return `I couldn't find open item ${index + 1}. Send “todo” or “shop” to see the current numbers.`;
+    selected.done = true;
+    selected.completedAt = new Date().toISOString();
+    return `Done: ${selected.text} ✓`;
+  }
+  return `I didn't recognize that command. ${help}`;
+}
+
+async function handleTelegramWebhook(req, res) {
+  if (req.method !== "POST") { res.writeHead(405, { allow: "POST" }); res.end("Method not allowed"); return; }
+  if (!sharedMode || misconfigured) { json(res, 503, { error: "Configure shared mode before enabling the Telegram bot." }); return; }
+  const expected = process.env.TELEGRAM_WEBHOOK_SECRET;
+  if (!expected || !sameSecret(req.headers["x-telegram-bot-api-secret-token"], expected)) { res.writeHead(401); res.end("Invalid webhook secret"); return; }
+  const payload = await readJsonBody(req);
+  const message = payload.message;
+  const chatId = message?.chat?.id;
+  const text = message?.text;
+  if (!chatId || !text) { json(res, 200, { ok: true, ignored: true }); return; }
+  const response = await updateStore((store) => runTelegramCommand(store, chatId, text));
+  json(res, 200, { ok: true });
+  try { await sendTelegramMessage(chatId, response); } catch (error) { console.error("Telegram reply failed:", error.message); }
+}
+
 function openItems(store, spaceId, type) {
   return store.items.filter((item) => item.spaceId === spaceId && item.type === type && !item.done)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -273,7 +343,8 @@ function runWhatsAppCommand(store, phone, text) {
   const command = String(text || "").trim();
   const lower = command.toLowerCase();
   const help = "Try: todo · shop · add <task> · shop add <item> · done <number> · shop done <number> · help";
-  if (!store.spaces.some((space) => space.id === spaceId)) return `I couldn't find the space “${spaceId}”. Check WHATSAPP_SPACE_BY_PHONE.`;
+  const targetSpace = store.spaces.find((space) => space.id === spaceId);
+  if (!targetSpace || (targetSpace.expiresAt && Date.parse(targetSpace.expiresAt) <= Date.now())) return `I couldn't find an active space for this number. Check WHATSAPP_SPACE_BY_PHONE.`;
 
   if (lower === "help" || lower === "hi" || lower === "hello") return help;
   if (lower === "todo" || lower === "todos" || lower === "list" || lower === "list todo") return listReply(store, spaceId, "todo");
@@ -410,6 +481,7 @@ async function apiRoute(req, res, url) {
     json(res, 200, {
       mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
       whatsappConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_ALLOWED_NUMBERS),
+      telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_WEBHOOK_SECRET && process.env.TELEGRAM_SPACE_BY_CHAT),
       calendarFeedEnabled: Boolean(sharedMode && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
     });
     return;
@@ -443,6 +515,10 @@ async function apiRoute(req, res, url) {
     await handleWhatsAppWebhook(req, res, url);
     return;
   }
+  if (pathname === "/api/telegram") {
+    await handleTelegramWebhook(req, res);
+    return;
+  }
 
   if (pathname === "/api/calendar.ics" && req.method === "GET") {
     const isFeedRequest = sharedMode && sameSecret(url.searchParams.get("token"), process.env.CALENDAR_FEED_TOKEN);
@@ -470,12 +546,29 @@ async function apiRoute(req, res, url) {
       const body = await readJsonBody(req);
       const name = String(body.name || "").trim().slice(0, 40);
       if (!name) return json(res, 400, { error: "A space name is required." });
+      const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
+      if (body.expiresAt && (Number.isNaN(expiresAt.valueOf()) || expiresAt.valueOf() <= Date.now())) return json(res, 400, { error: "expiresAt must be a future date." });
       const space = await updateStore((store) => {
-        const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac" };
+        const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac", temporary: Boolean(expiresAt), ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) };
         store.spaces.push(created);
         return created;
       });
       json(res, 201, { space });
+      return;
+    }
+    const spaceMatch = pathname.match(/^\/api\/spaces\/([\w-]+)$/);
+    if (spaceMatch && req.method === "PATCH") {
+      const body = await readJsonBody(req);
+      if (body.restore !== true) return json(res, 400, { error: "Set restore to true to restore this tab." });
+      const space = await updateStore((store) => {
+        const found = store.spaces.find((candidate) => candidate.id === spaceMatch[1]);
+        if (!found) return null;
+        found.temporary = false;
+        delete found.expiresAt;
+        return found;
+      });
+      if (!space) return json(res, 404, { error: "Tab not found." });
+      json(res, 200, { space });
       return;
     }
     if (pathname === "/api/calendar-feed" && req.method === "GET") {
@@ -508,6 +601,7 @@ async function apiRoute(req, res, url) {
         return created;
       });
       json(res, 201, { item });
+      notifyTelegramSpace(item.spaceId, `Added ${item.type === "shopping" ? "grocery" : "task"}: ${item.text}`);
       return;
     }
     const itemMatch = pathname.match(/^\/api\/items\/([\w-]+)$/);
@@ -556,16 +650,20 @@ async function apiRoute(req, res, url) {
       });
       if (!itemResult) return json(res, 404, { error: "Item not found." });
       json(res, 200, itemResult);
+      if (itemResult.item.done !== undefined) notifyTelegramSpace(itemResult.item.spaceId, itemResult.item.done ? `Completed: ${itemResult.item.text}` : `Updated: ${itemResult.item.text}`);
       return;
     }
     if (itemMatch && req.method === "DELETE") {
-      const deleted = await updateStore((store) => {
+      const deletedItem = await updateStore((store) => {
+        const found = store.items.find((item) => item.id === itemMatch[1]);
+        if (!found) return null;
         const originalLength = store.items.length;
         store.items = store.items.filter((item) => item.id !== itemMatch[1]);
-        return store.items.length !== originalLength;
+        return store.items.length !== originalLength ? found : null;
       });
-      if (!deleted) return json(res, 404, { error: "Item not found." });
+      if (!deletedItem) return json(res, 404, { error: "Item not found." });
       json(res, 200, { deleted: true });
+      notifyTelegramSpace(deletedItem.spaceId, `Removed: ${deletedItem.text}`);
       return;
     }
     json(res, 404, { error: "API route not found." });

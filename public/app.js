@@ -17,7 +17,7 @@ const demoSeed = {
   ],
 };
 
-const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false };
+const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false };
 const el = (id) => document.getElementById(id);
 const itemList = el("itemList");
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -42,7 +42,12 @@ async function api(path, options = {}) {
   return payload;
 }
 
-function activeSpace() { return state.spaces.find((space) => space.id === state.activeSpaceId) || state.spaces[0]; }
+function spaceHasExpired(space) { return Boolean(space.expiresAt && Date.now() >= new Date(space.expiresAt).getTime()); }
+function activeSpace() {
+  const current = state.spaces.find((space) => space.id === state.activeSpaceId);
+  if (current && (!spaceHasExpired(current) || state.showArchivedTabs)) return current;
+  return state.spaces.find((space) => !spaceHasExpired(space)) || state.spaces[0];
+}
 function currentItems(type = state.activeType) { return state.items.filter((item) => item.spaceId === state.activeSpaceId && item.type === type); }
 function openItems(type = state.activeType) { return currentItems(type).filter((item) => !item.done); }
 
@@ -105,10 +110,18 @@ function safeCategory(category) {
 }
 
 function renderSpaces() {
-  el("spaceCount").textContent = state.spaces.length;
-  el("spaceNav").innerHTML = state.spaces.map((space) => {
+  const currentTabs = state.spaces.filter((space) => !spaceHasExpired(space));
+  const pastTabs = state.spaces.filter(spaceHasExpired);
+  el("spaceCount").textContent = currentTabs.length;
+  el("archivedTabsCount").textContent = pastTabs.length;
+  el("archivedTabsButton").classList.toggle("hidden", pastTabs.length === 0);
+  el("archivedTabsButton").setAttribute("aria-expanded", String(state.showArchivedTabs));
+  el("archivedTabsLabel").textContent = state.showArchivedTabs ? "Hide past day tabs" : "Past day tabs";
+  const visibleTabs = state.showArchivedTabs ? [...currentTabs, ...pastTabs] : currentTabs;
+  el("spaceNav").innerHTML = visibleTabs.map((space) => {
+    const expired = spaceHasExpired(space);
     const count = state.items.filter((item) => item.spaceId === space.id && !item.done).length;
-    return `<button class="space-button ${space.id === state.activeSpaceId ? "active" : ""}" data-space-id="${escapeHtml(space.id)}" data-color="${escapeHtml(space.color || "mint")}" type="button"><span class="space-icon">${escapeHtml(space.icon || "✦")}</span><span>${escapeHtml(space.name)}</span><span class="space-item-count">${count || ""}</span></button>`;
+    return `<div class="space-entry ${expired ? "past-day-entry" : ""}"><button class="space-button ${space.id === state.activeSpaceId ? "active" : ""}" data-space-id="${escapeHtml(space.id)}" data-color="${escapeHtml(space.color || "mint")}" type="button"><span class="space-icon">${escapeHtml(space.icon || "✦")}</span><span>${escapeHtml(space.name)}</span>${expired ? "<span class=\"past-day-label\">PAST</span>" : ""}<span class="space-item-count">${count || ""}</span></button>${expired ? `<button class="restore-space-button" data-restore-space-id="${escapeHtml(space.id)}" type="button">Restore</button>` : ""}</div>`;
   }).join("");
 }
 
@@ -163,6 +176,7 @@ function renderCalendar() {
 function render() {
   const space = activeSpace();
   if (!space) return;
+  state.activeSpaceId = space.id;
   el("currentSpaceCrumb").textContent = space.name;
   el("summarySpaceName").textContent = space.name;
   el("summarySpaceCounts").textContent = `${state.items.filter((item) => item.spaceId === space.id && item.type === "todo" && !item.done).length} to-dos · ${state.items.filter((item) => item.spaceId === space.id && item.type === "shopping" && !item.done).length} groceries`;
@@ -218,8 +232,8 @@ async function boot() {
     const config = await api("/api/config");
     state.mode = config.mode;
     state.calendarFeedEnabled = Boolean(config.calendarFeedEnabled);
-    el("whatsappStatus").textContent = config.whatsappConfigured ? "Webhook configured" : "Ready to connect";
-    el("whatsappDot").classList.toggle("connected", config.whatsappConfigured);
+    el("telegramStatus").textContent = config.telegramConfigured ? "Bot connected" : "Ready to connect";
+    el("telegramDot").classList.toggle("connected", config.telegramConfigured);
     setScreen({ mode: state.mode, authenticated: state.mode !== "shared" });
     if (state.mode === "demo") {
       const saved = demoState();
@@ -321,19 +335,37 @@ async function clearDone() {
   showToast("Completed items cleared.");
 }
 
-async function addSpace(name, icon) {
+async function addSpace(name, icon, lifetime) {
+  let expiresAt = null;
+  if (lifetime === "today") {
+    const endOfDay = new Date();
+    endOfDay.setHours(23, 59, 59, 999);
+    expiresAt = endOfDay.toISOString();
+  }
   if (state.mode === "shared") {
-    const response = await api("/api/spaces", { method: "POST", body: JSON.stringify({ name, icon }) });
+    const response = await api("/api/spaces", { method: "POST", body: JSON.stringify({ name, icon, expiresAt }) });
     state.spaces.push(response.space);
     state.activeSpaceId = response.space.id;
   } else {
-    const space = { id: crypto.randomUUID(), name, icon, color: "lilac" };
+    const space = { id: crypto.randomUUID(), name, icon, color: "lilac", temporary: Boolean(expiresAt), expiresAt };
     state.spaces.push(space);
     state.activeSpaceId = space.id;
   }
   state.filter = "open";
   render();
-  showToast(`Your “${name}” space is ready.`);
+  showToast(lifetime === "today" ? `“${name}” is ready for today. You can restore it later.` : `Your “${name}” tab is ready.`);
+}
+
+async function restoreSpace(id) {
+  const space = state.spaces.find((candidate) => candidate.id === id);
+  if (!space) return;
+  if (state.mode === "shared") await api(`/api/spaces/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ restore: true }) });
+  delete space.expiresAt;
+  space.temporary = false;
+  state.activeSpaceId = space.id;
+  state.showArchivedTabs = false;
+  render();
+  showToast(`“${space.name}” is back in your spaces.`);
 }
 
 async function openCalendarDialog() {
@@ -390,6 +422,16 @@ async function downloadCalendarFile() {
 }
 
 document.addEventListener("click", async (event) => {
+  const restoreButton = event.target.closest("[data-restore-space-id]");
+  if (restoreButton) {
+    try { await restoreSpace(restoreButton.dataset.restoreSpaceId); } catch (error) { showToast(error.message); }
+    return;
+  }
+  if (event.target.closest("#archivedTabsButton")) {
+    state.showArchivedTabs = !state.showArchivedTabs;
+    render();
+    return;
+  }
   const calendarItem = event.target.closest("[data-calendar-item-id]");
   if (calendarItem) { openEditDialog(calendarItem.dataset.calendarItemId); return; }
   const calendarDate = event.target.closest("[data-date]");
@@ -491,7 +533,7 @@ el("spaceForm").addEventListener("submit", async (event) => {
   const name = el("spaceName").value.trim();
   if (!name) return;
   try {
-    await addSpace(name, el("spaceIcon").value);
+    await addSpace(name, el("spaceIcon").value, el("spaceLifetime").value);
     el("spaceDialog").close();
     el("spaceForm").reset();
   } catch (error) { showToast(error.message); }
@@ -515,4 +557,7 @@ el("itemEditForm").addEventListener("submit", async (event) => {
 el("moreButton").addEventListener("click", () => showToast("Tip: use spaces to keep different parts of life tidy."));
 applyTheme(localStorage.getItem("spaces-theme") || "light");
 boot();
+setInterval(() => {
+  if (state.spaces.some((space) => space.expiresAt)) render();
+}, 60_000);
 
