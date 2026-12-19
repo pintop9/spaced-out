@@ -1,4 +1,5 @@
 import pg from "pg";
+import { randomUUID, randomBytes } from "node:crypto";
 
 const { Pool } = pg;
 
@@ -57,9 +58,8 @@ async function apiVector(text) {
 
 async function embedText(text) {
   if (embeddingProvider === "api") {
-    try {
-      return await apiVector(text);
-    } catch (error) {
+    try { return await apiVector(text); }
+    catch (error) {
       console.warn("Embedding request failed; the item will be indexed on a later write:", error.message);
       return null;
     }
@@ -72,9 +72,7 @@ function formatVector(vector) {
 }
 
 function cosineSimilarity(left, right) {
-  let dot = 0;
-  let leftNorm = 0;
-  let rightNorm = 0;
+  let dot = 0, leftNorm = 0, rightNorm = 0;
   for (let index = 0; index < left.length; index++) {
     dot += left[index] * (right[index] || 0);
     leftNorm += left[index] * left[index];
@@ -85,7 +83,14 @@ function cosineSimilarity(left, right) {
 }
 
 function rowToSpace(row) {
-  const space = { id: row.id, name: row.name, icon: row.icon || "✦", color: row.color || "lilac" };
+  const space = {
+    id: row.id,
+    name: row.name,
+    icon: row.icon || "✦",
+    color: row.color || "lilac",
+    visibility: row.visibility || "private",
+  };
+  if (row.role) space.role = row.role;
   if (row.temporary) space.temporary = true;
   if (row.expiresAt) space.expiresAt = new Date(row.expiresAt).toISOString();
   if (row.createdAt) space.createdAt = new Date(row.createdAt).toISOString();
@@ -119,7 +124,7 @@ const itemColumns = `id, space_id AS "spaceId", type, text, category,
 
 async function readStoreRows(client) {
   const query = (text, values) => (client || pool).query(text, values);
-  const spaces = (await query(`SELECT id, name, icon, color, temporary, expires_at AS "expiresAt", created_at AS "createdAt" FROM spaces ORDER BY created_at, id`)).rows.map(rowToSpace);
+  const spaces = (await query(`SELECT id, name, icon, color, visibility, temporary, expires_at AS "expiresAt", created_at AS "createdAt" FROM spaces ORDER BY created_at, id`)).rows.map(rowToSpace);
   const items = (await query(`SELECT ${itemColumns} FROM items ORDER BY created_at, id`)).rows.map(rowToItem);
   const processedMessageIds = (await query("SELECT message_id FROM processed_messages ORDER BY seen_at DESC LIMIT 1000")).rows.map((row) => row.message_id);
   return { spaces, items, processedMessageIds };
@@ -139,11 +144,12 @@ async function writeStore(store, client) {
   const query = (text, values) => (client || pool).query(text, values);
   for (const space of store.spaces || []) {
     await query(
-      `INSERT INTO spaces (id, name, icon, color, temporary, expires_at, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::timestamptz, now()))
+      `INSERT INTO spaces (id, name, icon, color, visibility, temporary, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8::timestamptz, now()))
        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, icon = EXCLUDED.icon, color = EXCLUDED.color,
-         temporary = EXCLUDED.temporary, expires_at = EXCLUDED.expires_at`,
-      [space.id, space.name, space.icon || "✦", space.color || "lilac", Boolean(space.temporary), isoOrNull(space.expiresAt), isoOrNull(space.createdAt)],
+         visibility = EXCLUDED.visibility, temporary = EXCLUDED.temporary, expires_at = EXCLUDED.expires_at`,
+      [space.id, space.name, space.icon || "✦", space.color || "lilac", space.visibility || "public",
+        Boolean(space.temporary), isoOrNull(space.expiresAt), isoOrNull(space.createdAt)],
     );
   }
   const spaceIds = (store.spaces || []).map((space) => space.id);
@@ -199,14 +205,18 @@ export async function initDatabase(seedStore) {
   try {
     await pool.query("CREATE EXTENSION IF NOT EXISTS vector");
   } catch (error) {
-    throw new Error(`The pgvector extension is unavailable on this database. Install pgvector and run CREATE EXTENSION vector; (${error.message})`);
+    throw new Error(`The pgvector extension is unavailable. Install pgvector and run CREATE EXTENSION vector; (${error.message})`);
   }
+
+  // Core tables
   await pool.query("CREATE TABLE IF NOT EXISTS app_settings (key text PRIMARY KEY, value text NOT NULL)");
   await pool.query(`CREATE TABLE IF NOT EXISTS spaces (
     id text PRIMARY KEY,
     name text NOT NULL,
     icon text,
     color text,
+    visibility text NOT NULL DEFAULT 'public',
+    owner_id text,
     temporary boolean,
     expires_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now())`);
@@ -226,13 +236,47 @@ export async function initDatabase(seedStore) {
     created_at timestamptz NOT NULL,
     embedding vector)`);
   await pool.query("CREATE TABLE IF NOT EXISTS processed_messages (message_id text PRIMARY KEY, seen_at timestamptz NOT NULL DEFAULT now())");
+
+  // User & membership tables
+  await pool.query(`CREATE TABLE IF NOT EXISTS users (
+    id text PRIMARY KEY,
+    username text NOT NULL UNIQUE,
+    display_name text NOT NULL,
+    password_hash text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS space_members (
+    space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL DEFAULT 'member',
+    joined_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (space_id, user_id))`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS space_invites (
+    id text PRIMARY KEY,
+    space_id text NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+    token text NOT NULL UNIQUE,
+    created_by text NOT NULL REFERENCES users(id),
+    expires_at timestamptz NOT NULL,
+    used_by text REFERENCES users(id),
+    used_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now())`);
+
+  // Indices
   await pool.query("CREATE INDEX IF NOT EXISTS items_space_idx ON items (space_id)");
+  await pool.query("CREATE INDEX IF NOT EXISTS space_members_user_idx ON space_members (user_id)");
+
+  // Alter spaces: add columns if missing (migration)
+  await pool.query(`ALTER TABLE spaces ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'public'`);
+  await pool.query(`ALTER TABLE spaces ADD COLUMN IF NOT EXISTS owner_id text`);
+
+  // Seed from JSON store if DB is empty
   const counts = await pool.query("SELECT (SELECT count(*) FROM spaces) AS spaces, (SELECT count(*) FROM items) AS items");
   const empty = Number(counts.rows[0].spaces) === 0 && Number(counts.rows[0].items) === 0;
   if (empty && seedStore?.spaces?.length) {
     await withTransaction(async (client) => writeStore(seedStore, client));
-    console.info("Imported the existing Spaces lists into Postgres.");
+    console.info("Imported existing Spaces lists into Postgres.");
   }
+
+  // Embedding dimension probe
   const probe = await embedText("spaces search probe");
   if (probe) {
     await pool.query("INSERT INTO app_settings (key, value) VALUES ('embedding_dimensions', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [String(probe.length)]);
@@ -241,9 +285,7 @@ export async function initDatabase(seedStore) {
   await backfillEmbeddings();
 }
 
-export async function readStore() {
-  return readStoreRows(null);
-}
+export async function readStore() { return readStoreRows(null); }
 
 export async function updateStore(mutator) {
   return withTransaction(async (client) => {
@@ -258,7 +300,7 @@ export async function searchItems(queryText, spaceId) {
   const vector = await embedText(queryText);
   if (!vector) return [];
   const { rows } = await pool.query(
-    `SELECT ${itemColumns.replace("created_at AS \"createdAt\"", "created_at AS \"createdAt\", i.embedding <=> $1::vector AS distance")}
+    `SELECT ${itemColumns.replace('created_at AS "createdAt"', 'created_at AS "createdAt", i.embedding <=> $1::vector AS distance')}
        FROM items i
       WHERE i.embedding IS NOT NULL AND ($2::text IS NULL OR i.space_id = $2)
       ORDER BY i.embedding <=> $1::vector
@@ -267,6 +309,8 @@ export async function searchItems(queryText, spaceId) {
   );
   return rows.map((row) => rowToItem({ ...row, similarity: 1 - Number(row.distance) })).filter((item) => item.similarity >= minimumSimilarity);
 }
+
+export async function ping() { await pool.query("SELECT 1"); }
 
 export async function searchInMemory(store, queryText, spaceId) {
   const queryVector = localVector(queryText);
@@ -278,4 +322,197 @@ export async function searchInMemory(store, queryText, spaceId) {
   }
   scored.sort((a, b) => b.similarity - a.similarity);
   return scored.slice(0, 20);
+}
+
+// ── User management ──────────────────────────────────────────────────────────
+
+export async function createUser(username, displayName, passwordHash) {
+  const id = randomUUID();
+  const { rows } = await pool.query(
+    `INSERT INTO users (id, username, display_name, password_hash)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, username, display_name AS "displayName"`,
+    [id, username.toLowerCase().trim(), displayName.trim(), passwordHash],
+  );
+  return rows[0];
+}
+
+export async function findUserByUsername(username) {
+  const { rows } = await pool.query(
+    `SELECT id, username, display_name AS "displayName", password_hash AS "passwordHash"
+     FROM users WHERE username = $1`,
+    [username.toLowerCase().trim()],
+  );
+  return rows[0] || null;
+}
+
+export async function getUserById(id) {
+  const { rows } = await pool.query(
+    `SELECT id, username, display_name AS "displayName" FROM users WHERE id = $1`,
+    [id],
+  );
+  return rows[0] || null;
+}
+
+export async function getUserCount() {
+  const { rows } = await pool.query("SELECT count(*) AS cnt FROM users");
+  return Number(rows[0].cnt);
+}
+
+// ── Space membership ─────────────────────────────────────────────────────────
+
+export async function getUserSpaces(userId) {
+  const { rows } = await pool.query(
+    `SELECT s.id, s.name, s.icon, s.color, s.visibility, s.temporary,
+       s.expires_at AS "expiresAt", s.created_at AS "createdAt", sm.role
+     FROM spaces s
+     JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = $1
+     ORDER BY s.created_at, s.id`,
+    [userId],
+  );
+  return rows.map(rowToSpace);
+}
+
+export async function userCanAccessSpace(userId, spaceId) {
+  const { rows } = await pool.query(
+    "SELECT 1 FROM space_members WHERE space_id = $1 AND user_id = $2",
+    [spaceId, userId],
+  );
+  return rows.length > 0;
+}
+
+export async function addSpaceMember(spaceId, userId, role = "member") {
+  await pool.query(
+    `INSERT INTO space_members (space_id, user_id, role)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+    [spaceId, userId, role],
+  );
+}
+
+export async function removeSpaceMember(spaceId, userId) {
+  await pool.query("DELETE FROM space_members WHERE space_id = $1 AND user_id = $2", [spaceId, userId]);
+}
+
+export async function getSpaceMembers(spaceId) {
+  const { rows } = await pool.query(
+    `SELECT u.id, u.username, u.display_name AS "displayName", sm.role, sm.joined_at AS "joinedAt"
+     FROM space_members sm
+     JOIN users u ON u.id = sm.user_id
+     WHERE sm.space_id = $1
+     ORDER BY sm.joined_at`,
+    [spaceId],
+  );
+  return rows;
+}
+
+export async function createSpaceWithOwner(name, icon, color, visibility, ownerId, expiresAt) {
+  const id = randomUUID();
+  const { rows } = await pool.query(
+    `INSERT INTO spaces (id, name, icon, color, visibility, owner_id, temporary, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)
+     RETURNING id, name, icon, color, visibility, temporary, expires_at AS "expiresAt", created_at AS "createdAt"`,
+    [id, name, icon || "✦", color || "lilac", visibility || "private", ownerId, Boolean(expiresAt), expiresAt || null],
+  );
+  await addSpaceMember(id, ownerId, "owner");
+  return rowToSpace(rows[0]);
+}
+
+export async function getPublicSpaces(userId) {
+  const { rows } = await pool.query(
+    `SELECT s.id, s.name, s.icon, s.color, s.visibility,
+       COUNT(sm2.user_id)::int AS "memberCount"
+     FROM spaces s
+     LEFT JOIN space_members sm2 ON sm2.space_id = s.id
+     WHERE s.visibility = 'public'
+       AND NOT EXISTS (
+         SELECT 1 FROM space_members sm WHERE sm.space_id = s.id AND sm.user_id = $1
+       )
+     GROUP BY s.id
+     ORDER BY s.name`,
+    [userId],
+  );
+  return rows.map((row) => ({ ...rowToSpace(row), memberCount: row.memberCount }));
+}
+
+export async function joinPublicSpace(spaceId, userId) {
+  const { rows } = await pool.query(
+    "SELECT id, visibility FROM spaces WHERE id = $1",
+    [spaceId],
+  );
+  if (!rows.length) throw Object.assign(new Error("Space not found."), { status: 404 });
+  if (rows[0].visibility !== "public") throw Object.assign(new Error("This space is private."), { status: 403 });
+  await addSpaceMember(spaceId, userId, "member");
+}
+
+// ── Invites ───────────────────────────────────────────────────────────────────
+
+export async function createSpaceInvite(spaceId, createdBy) {
+  const id = randomUUID();
+  const token = randomBytes(24).toString("base64url");
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const { rows } = await pool.query(
+    `INSERT INTO space_invites (id, space_id, token, created_by, expires_at)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING id, token, expires_at AS "expiresAt"`,
+    [id, spaceId, token, createdBy, expiresAt],
+  );
+  return rows[0];
+}
+
+export async function acceptSpaceInvite(token, userId) {
+  const { rows } = await pool.query(
+    `SELECT si.id, si.space_id AS "spaceId", si.expires_at AS "expiresAt", si.used_by AS "usedBy"
+     FROM space_invites si WHERE si.token = $1`,
+    [token],
+  );
+  if (!rows.length) throw Object.assign(new Error("Invite link not found."), { status: 404 });
+  const invite = rows[0];
+  if (invite.usedBy) throw Object.assign(new Error("This invite has already been used."), { status: 409 });
+  if (new Date(invite.expiresAt) < new Date()) throw Object.assign(new Error("This invite has expired."), { status: 410 });
+  await pool.query("UPDATE space_invites SET used_by = $1, used_at = now() WHERE id = $2", [userId, invite.id]);
+  await addSpaceMember(invite.spaceId, userId, "member");
+  const { rows: spaceRows } = await pool.query(
+    `SELECT id, name, icon, color, visibility, temporary, expires_at AS "expiresAt", created_at AS "createdAt"
+     FROM spaces WHERE id = $1`,
+    [invite.spaceId],
+  );
+  return { ...rowToSpace(spaceRows[0]), role: "member" };
+}
+
+// ── Seed initial users on first boot ─────────────────────────────────────────
+
+export async function seedInitialUsers(users) {
+  const count = await getUserCount();
+  if (count > 0) return false;
+  for (const user of users) {
+    await createUser(user.username, user.displayName, user.passwordHash);
+  }
+  // Make all existing spaces members of the first user (owner)
+  if (users.length > 0) {
+    const firstUser = await findUserByUsername(users[0].username);
+    if (firstUser) {
+      const { rows } = await pool.query("SELECT id FROM spaces");
+      for (const row of rows) {
+        await pool.query(
+          "INSERT INTO space_members (space_id, user_id, role) VALUES ($1, $2, 'owner') ON CONFLICT DO NOTHING",
+          [row.id, firstUser.id],
+        );
+        await pool.query("UPDATE spaces SET owner_id = $1 WHERE id = $2 AND owner_id IS NULL", [firstUser.id, row.id]);
+      }
+      // Second user gets member access to all spaces
+      if (users.length > 1) {
+        const secondUser = await findUserByUsername(users[1].username);
+        if (secondUser) {
+          for (const row of rows) {
+            await pool.query(
+              "INSERT INTO space_members (space_id, user_id, role) VALUES ($1, $2, 'member') ON CONFLICT DO NOTHING",
+              [row.id, secondUser.id],
+            );
+          }
+        }
+      }
+    }
+  }
+  return true;
 }

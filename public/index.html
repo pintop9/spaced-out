@@ -25,6 +25,12 @@
         <form id="loginForm" class="login-form">
           <label for="accessCode">Access code</label>
           <input id="accessCode" name="code" type="password" autocomplete="current-password" placeholder="Enter your code" required />
+          <div id="loginUsernameField" class="hidden">
+            <label for="loginUsername">Username</label>
+            <input id="loginUsername" name="username" type="text" autocomplete="username" placeholder="Your username" />
+            <label for="loginPassword">Password</label>
+            <input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="Your password" />
+          </div>
           <button class="button button-primary" type="submit">Open Spaces <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button>
           <p id="loginError" class="form-error" role="alert"></p>
         </form>
@@ -153,6 +159,7 @@
             <div class="rail-card space-summary-card">
               <div class="rail-title-row"><span class="rail-icon"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></span><span>IN THIS SPACE</span></div>
               <div class="space-summary"><strong id="summarySpaceName">Home</strong><span id="summarySpaceCounts">0 to-dos · 0 groceries</span></div>
+              <button id="inviteButton" class="invite-button hidden" type="button">Invite with a link</button>
               <div class="summary-divider"></div>
               <div class="shared-with"><div class="avatar-stack"><span class="mini-avatar mini-a">Y</span><span class="mini-avatar mini-b">+</span></div><span>Shared with your people</span></div>
             </div>
@@ -179,6 +186,8 @@
         <select id="spaceIcon" name="icon"><option>⌂</option><option>✦</option><option>♡</option><option>✿</option><option>▤</option><option>☀</option></select>
         <label for="spaceLifetime">Keep this tab</label>
         <select id="spaceLifetime" name="lifetime"><option value="permanent">Until I remove it</option><option value="today">For today only</option></select>
+        <label for="spaceVisibility">Who can join</label>
+        <select id="spaceVisibility" name="visibility"><option value="private">Private — invite only</option><option value="public">Public — anyone with the link can join</option></select>
         <p class="temporary-tab-note">Today-only tabs move to Past day tabs at midnight. Their lists stay saved and can be restored.</p>
         <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Create tab <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button></div>
       </form>

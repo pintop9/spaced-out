@@ -1,4 +1,5 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -39,7 +40,24 @@ const seededItems = [
 
 const sharedMode = Boolean(process.env.APP_ACCESS_CODE && process.env.SESSION_SECRET);
 const misconfigured = Boolean(process.env.APP_ACCESS_CODE) !== Boolean(process.env.SESSION_SECRET);
+const startedAt = Date.now();
+const scryptAsync = promisify(scrypt);
 let writeQueue = Promise.resolve();
+
+// ── Password helpers ──────────────────────────────────────────────────────────
+async function hashPassword(password) {
+  const salt = randomUUID().replace(/-/g, "");
+  const derived = await scryptAsync(password, salt, 64);
+  return `${salt}:${derived.toString("hex")}`;
+}
+
+async function verifyPassword(password, stored) {
+  const [salt, hex] = stored.split(":");
+  if (!salt || !hex) return false;
+  const derived = await scryptAsync(password, salt, 64);
+  const expected = Buffer.from(hex, "hex");
+  return derived.length === expected.length && timingSafeEqual(derived, expected);
+}
 
 function json(res, status, payload, extraHeaders = {}) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
@@ -129,19 +147,25 @@ function hasValidSession(req) {
   const expectedBuffer = Buffer.from(expected);
   if (actualBuffer.length !== expectedBuffer.length || !timingSafeEqual(actualBuffer, expectedBuffer)) return false;
   try {
-    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")).expiresAt > Date.now();
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return data.expiresAt > Date.now() ? data : false;
   } catch {
     return false;
   }
 }
 
-function setSessionCookie(res, shouldClear = false) {
+function getSessionUser(req) {
+  const data = hasValidSession(req);
+  return data ? (data.userId || null) : null;
+}
+
+function setSessionCookie(res, userId = null, shouldClear = false) {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
   if (shouldClear) {
     res.setHeader("Set-Cookie", `space_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
     return;
   }
-  const payload = Buffer.from(JSON.stringify({ expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000 })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000, userId })).toString("base64url");
   const signature = sessionSignature(payload);
   res.setHeader("Set-Cookie", `space_session=${payload}.${signature}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800${secure}`);
 }
@@ -161,10 +185,20 @@ function ensureSharedMode(res) {
 function ensureAuthenticated(req, res) {
   if (!ensureSharedMode(res)) return false;
   if (!hasValidSession(req)) {
-    json(res, 401, { error: "Sign in with the shared access code to continue." });
+    json(res, 401, { error: "Sign in to continue." });
     return false;
   }
   return true;
+}
+
+function ensureAuthenticatedUser(req, res) {
+  if (!ensureSharedMode(res)) return null;
+  const userId = getSessionUser(req);
+  if (!userId) {
+    json(res, 401, { error: "Sign in to continue." });
+    return null;
+  }
+  return userId;
 }
 
 function verifyMetaSignature(rawBody, signatureHeader) {
@@ -495,38 +529,151 @@ async function handleWhatsAppWebhook(req, res, url) {
 async function apiRoute(req, res, url) {
   const pathname = url.pathname;
 
+  // ── Health check (step 3) ──────────────────────────────────────────────────
+  if (pathname === "/api/health" && req.method === "GET") {
+    const dbOk = db ? await db.ping().then(() => true).catch(() => false) : null;
+    const status = dbOk === false ? 503 : 200;
+    json(res, status, {
+      ok: status === 200,
+      mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
+      db: dbOk === null ? "json-file" : dbOk ? "ok" : "error",
+      uptime: Math.floor((Date.now() - startedAt) / 1000),
+    });
+    return;
+  }
+
   if (pathname === "/api/config" && req.method === "GET") {
+    const userId = getSessionUser(req);
     json(res, 200, {
       mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
       whatsappConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_ALLOWED_NUMBERS),
       telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_WEBHOOK_SECRET && process.env.TELEGRAM_SPACE_BY_CHAT),
       semanticSearch: Boolean(db),
       calendarFeedEnabled: Boolean(sharedMode && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
+      userAuth: Boolean(db),
+      userId: userId || null,
     });
     return;
   }
 
+  // ── User auth (step 4) ────────────────────────────────────────────────────
+  if (pathname === "/api/users/register" && req.method === "POST") {
+    if (!db) return json(res, 501, { error: "User accounts require a database connection." });
+    const body = await readJsonBody(req);
+    const username = String(body.username || "").trim().slice(0, 40);
+    const displayName = String(body.displayName || body.username || "").trim().slice(0, 60);
+    const password = String(body.password || "");
+    if (!username || !password) return json(res, 400, { error: "username and password are required." });
+    if (password.length < 8) return json(res, 400, { error: "Password must be at least 8 characters." });
+    try {
+      const passwordHash = await hashPassword(password);
+      const user = await db.createUser(username, displayName || username, passwordHash);
+      setSessionCookie(res, user.id);
+      json(res, 201, { user: { id: user.id, username: user.username, displayName: user.displayName } });
+    } catch (error) {
+      if (error.code === "23505") return json(res, 409, { error: "That username is already taken." });
+      throw error;
+    }
+    return;
+  }
+
   if (pathname === "/api/session" && req.method === "GET") {
-    json(res, 200, { mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo", authenticated: !sharedMode || hasValidSession(req) });
+    const userId = getSessionUser(req);
+    let user = null;
+    if (userId && db) user = await db.getUserById(userId).catch(() => null);
+    json(res, 200, {
+      mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
+      authenticated: !sharedMode || Boolean(hasValidSession(req)),
+      user: user ? { id: user.id, username: user.username, displayName: user.displayName } : null,
+    });
     return;
   }
   if (pathname === "/api/session" && req.method === "POST") {
     if (!ensureSharedMode(res)) return;
     const body = await readJsonBody(req);
+
+    // Per-user login (when db is available)
+    if (db && body.username) {
+      const username = String(body.username || "").trim();
+      const password = String(body.password || "");
+      if (!username || !password) return json(res, 400, { error: "username and password are required." });
+      const user = await db.findUserByUsername(username);
+      if (!user || !(await verifyPassword(password, user.passwordHash))) {
+        json(res, 401, { error: "Incorrect username or password." });
+        return;
+      }
+      setSessionCookie(res, user.id);
+      json(res, 200, { authenticated: true, user: { id: user.id, username: user.username, displayName: user.displayName } });
+      return;
+    }
+
+    // Legacy shared-code login (fallback when no db or no username given)
     const expected = Buffer.from(process.env.APP_ACCESS_CODE || "");
     const actual = Buffer.from(String(body.code || ""));
     const valid = actual.length === expected.length && timingSafeEqual(actual, expected);
-    if (!valid) {
-      json(res, 401, { error: "That access code didn't match." });
-      return;
-    }
-    setSessionCookie(res);
-    json(res, 200, { authenticated: true });
+    if (!valid) { json(res, 401, { error: "That access code didn't match." }); return; }
+    setSessionCookie(res, null);
+    json(res, 200, { authenticated: true, user: null });
     return;
   }
   if (pathname === "/api/session" && req.method === "DELETE") {
-    setSessionCookie(res, true);
+    setSessionCookie(res, null, true);
     json(res, 200, { authenticated: false });
+    return;
+  }
+
+  // ── Space invites ─────────────────────────────────────────────────────────
+  if (pathname.match(/^\/api\/spaces\/([\w-]+)\/invite$/) && req.method === "POST") {
+    if (!db) return json(res, 501, { error: "Invites require a database connection." });
+    const userId = ensureAuthenticatedUser(req, res);
+    if (!userId) return;
+    const spaceId = pathname.match(/^\/api\/spaces\/([\w-]+)\/invite$/)[1];
+    if (!(await db.userCanAccessSpace(userId, spaceId))) return json(res, 403, { error: "You are not a member of this space." });
+    const invite = await db.createSpaceInvite(spaceId, userId);
+    const baseUrl = String(process.env.PUBLIC_APP_URL || `${req.headers["x-forwarded-proto"] || "http"}://${req.headers.host || "localhost"}`).replace(/\/$/, "");
+    json(res, 201, { token: invite.token, url: `${baseUrl}/join/${invite.token}`, expiresAt: invite.expiresAt });
+    return;
+  }
+
+  if (pathname.match(/^\/api\/invites\/([\w-]+)\/accept$/) && req.method === "POST") {
+    if (!db) return json(res, 501, { error: "Invites require a database connection." });
+    const userId = ensureAuthenticatedUser(req, res);
+    if (!userId) return;
+    const token = pathname.match(/^\/api\/invites\/([\w-]+)\/accept$/)[1];
+    const space = await db.acceptSpaceInvite(token, userId);
+    json(res, 200, { space });
+    return;
+  }
+
+  // ── Public space discovery ────────────────────────────────────────────────
+  if (pathname === "/api/spaces/public" && req.method === "GET") {
+    if (!db) return json(res, 501, { error: "Public spaces require a database connection." });
+    const userId = ensureAuthenticatedUser(req, res);
+    if (!userId) return;
+    const spaces = await db.getPublicSpaces(userId);
+    json(res, 200, { spaces });
+    return;
+  }
+
+  if (pathname.match(/^\/api\/spaces\/([\w-]+)\/join$/) && req.method === "POST") {
+    if (!db) return json(res, 501, { error: "Joining spaces requires a database connection." });
+    const userId = ensureAuthenticatedUser(req, res);
+    if (!userId) return;
+    const spaceId = pathname.match(/^\/api\/spaces\/([\w-]+)\/join$/)[1];
+    await db.joinPublicSpace(spaceId, userId);
+    json(res, 200, { joined: true });
+    return;
+  }
+
+  // ── Space members ─────────────────────────────────────────────────────────
+  if (pathname.match(/^\/api\/spaces\/([\w-]+)\/members$/) && req.method === "GET") {
+    if (!db) return json(res, 501, { error: "Member lists require a database connection." });
+    const userId = ensureAuthenticatedUser(req, res);
+    if (!userId) return;
+    const spaceId = pathname.match(/^\/api\/spaces\/([\w-]+)\/members$/)[1];
+    if (!(await db.userCanAccessSpace(userId, spaceId))) return json(res, 403, { error: "Not a member of this space." });
+    const members = await db.getSpaceMembers(spaceId);
+    json(res, 200, { members });
     return;
   }
 
@@ -556,9 +703,23 @@ async function apiRoute(req, res, url) {
 
   if (pathname.startsWith("/api/")) {
     if (!ensureAuthenticated(req, res)) return;
+    const sessionUserId = getSessionUser(req);
+    const ensureSpaceMember = async (spaceId) => {
+      if (!db || !sessionUserId) return true;
+      if (await db.userCanAccessSpace(sessionUserId, spaceId)) return true;
+      json(res, 403, { error: "You are not a member of this space." });
+      return false;
+    };
     if (pathname === "/api/spaces" && req.method === "GET") {
-      const store = await readStore();
-      json(res, 200, { spaces: store.spaces });
+      // Per-user spaces when db is active, otherwise full store
+      const userId = getSessionUser(req);
+      if (db && userId) {
+        const spaces = await db.getUserSpaces(userId);
+        json(res, 200, { spaces });
+      } else {
+        const store = await readStore();
+        json(res, 200, { spaces: store.spaces });
+      }
       return;
     }
     if (pathname === "/api/spaces" && req.method === "POST") {
@@ -567,12 +728,19 @@ async function apiRoute(req, res, url) {
       if (!name) return json(res, 400, { error: "A space name is required." });
       const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
       if (body.expiresAt && (Number.isNaN(expiresAt.valueOf()) || expiresAt.valueOf() <= Date.now())) return json(res, 400, { error: "expiresAt must be a future date." });
-      const space = await updateStore((store) => {
-        const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac", temporary: Boolean(expiresAt), ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) };
-        store.spaces.push(created);
-        return created;
-      });
-      json(res, 201, { space });
+      const userId = getSessionUser(req);
+      const visibility = ["public", "private"].includes(body.visibility) ? body.visibility : "private";
+      if (db && userId) {
+        const space = await db.createSpaceWithOwner(name, String(body.icon || "✦").slice(0, 4), body.color || "lilac", visibility, userId, expiresAt?.toISOString() || null);
+        json(res, 201, { space });
+      } else {
+        const space = await updateStore((store) => {
+          const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac", visibility, temporary: Boolean(expiresAt), ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) };
+          store.spaces.push(created);
+          return created;
+        });
+        json(res, 201, { space });
+      }
       return;
     }
     const spaceMatch = pathname.match(/^\/api\/spaces\/([\w-]+)$/);
@@ -600,6 +768,7 @@ async function apiRoute(req, res, url) {
     if (pathname === "/api/items" && req.method === "GET") {
       const spaceId = url.searchParams.get("spaceId");
       if (!spaceId) return json(res, 400, { error: "spaceId is required." });
+      if (!(await ensureSpaceMember(spaceId))) return;
       const store = await readStore();
       json(res, 200, { items: store.items.filter((item) => item.spaceId === spaceId) });
       return;
@@ -609,7 +778,14 @@ async function apiRoute(req, res, url) {
       if (!query) return json(res, 400, { error: "A search query is required." });
       const spaceId = url.searchParams.get("spaceId");
       if (db) {
-        json(res, 200, { results: await db.searchItems(query, spaceId), semantic: true });
+        const results = await db.searchItems(query, spaceId);
+        let visible = results;
+        if (sessionUserId) {
+          const userSpaces = await db.getUserSpaces(sessionUserId);
+          const allowed = new Set(userSpaces.map((space) => space.id));
+          visible = results.filter((item) => allowed.has(item.spaceId));
+        }
+        json(res, 200, { results: visible, semantic: true });
         return;
       }
       const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -624,6 +800,7 @@ async function apiRoute(req, res, url) {
       const body = await readJsonBody(req);
       const text = String(body.text || "").trim().slice(0, 180);
       if (!text || !["todo", "shopping"].includes(body.type)) return json(res, 400, { error: "A valid item and list type are required." });
+      if (!(await ensureSpaceMember(body.spaceId))) return;
       const dueDate = body.dueDate || null;
       const recurrence = ["daily", "weekdays", "weekly", "monthly"].includes(body.recurrence) ? body.recurrence : "none";
       const priority = [1, 2, 3, 4].includes(Number(body.priority)) ? Number(body.priority) : 4;
@@ -645,6 +822,12 @@ async function apiRoute(req, res, url) {
       const itemId = itemMatch[1];
       if (body.done !== undefined && typeof body.done !== "boolean") return json(res, 400, { error: "done must be true or false." });
       if (body.dueDate !== undefined && !validDateOnly(body.dueDate)) return json(res, 400, { error: "dueDate must be a valid YYYY-MM-DD date." });
+      // Verify membership before mutating
+      if (db && sessionUserId) {
+        const store = await readStore();
+        const found = store.items.find((candidate) => candidate.id === itemId);
+        if (found && !(await db.userCanAccessSpace(sessionUserId, found.spaceId))) return json(res, 403, { error: "You are not a member of this space." });
+      }
       const itemResult = await updateStore((store) => {
         const found = store.items.find((candidate) => candidate.id === itemId);
         if (!found) return null;
@@ -714,7 +897,7 @@ async function staticFile(req, res, pathname) {
     res.end("Method not allowed");
     return;
   }
-  const requestedPath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
+  const requestedPath = pathname === "/" || pathname.startsWith("/join/") ? "/index.html" : decodeURIComponent(pathname);
   const filename = path.resolve(publicDir, `.${requestedPath}`);
   if (!filename.startsWith(`${publicDir}${path.sep}`) && filename !== path.join(publicDir, "index.html")) {
     res.writeHead(403);
@@ -753,6 +936,19 @@ if (db) {
   try {
     await db.initDatabase(await readJsonStore());
     console.info("Shared storage is served by Postgres with pgvector semantic search.");
+    // Seed initial accounts once: SEED_USERS="aviv:Aviv:password-one,dana:Dana:password-two"
+    const seedSpec = String(process.env.SEED_USERS || "").trim();
+    if (seedSpec) {
+      const entries = seedSpec.split(",").map((part) => part.split(":")).filter((parts) => parts.length === 3 && parts[0] && parts[2]);
+      if (entries.length) {
+        const users = [];
+        for (const [username, displayName, password] of entries) {
+          users.push({ username, displayName: displayName || username, passwordHash: await hashPassword(password) });
+        }
+        const seeded = await db.seedInitialUsers(users);
+        console.info(seeded ? `Seeded ${users.length} initial user account(s) from SEED_USERS.` : "Users already exist; SEED_USERS was ignored.");
+      }
+    }
   } catch (error) {
     console.error("Postgres setup failed:", error.message);
     process.exit(1);

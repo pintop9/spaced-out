@@ -1,4 +1,9 @@
 const storageKey = "spaces-list-demo-v1";
+function generateId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, c =>
+    (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
+}
 function localDateISO(offset = 0) { const date = new Date(); date.setDate(date.getDate() + offset); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; }
 const demoSeed = {
   spaces: [
@@ -17,7 +22,7 @@ const demoSeed = {
   ],
 };
 
-const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false, semanticSearch: false, searchTimer: null };
+const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false, semanticSearch: false, searchTimer: null, userAuth: false, currentUser: null };
 const el = (id) => document.getElementById(id);
 const itemList = el("itemList");
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -190,6 +195,7 @@ function render() {
   el("itemList").classList.toggle("hidden", calendarActive);
   if (calendarActive) el("emptyState").classList.add("hidden");
   document.querySelectorAll(".view-button").forEach((button) => button.classList.toggle("active", button.dataset.view === state.activeView));
+  el("inviteButton")?.classList.toggle("hidden", !(state.mode === "shared" && state.userAuth));
   document.querySelectorAll(".list-tab").forEach((button) => {
     const active = button.dataset.type === state.activeType;
     button.classList.toggle("active", active);
@@ -219,6 +225,14 @@ function setScreen({ authenticated, mode }) {
   el("appShell").classList.toggle("hidden", mode === "shared" && !authenticated);
   el("signOutButton").classList.toggle("hidden", mode !== "shared");
   el("storageMode").textContent = mode === "shared" ? "Shared server" : "Private demo";
+  if (state.currentUser?.displayName) el("storageMode").textContent = state.currentUser.displayName;
+  const loginUsernameField = el("loginUsernameField");
+  if (loginUsernameField) loginUsernameField.classList.toggle("hidden", !state.userAuth);
+  if (state.userAuth) {
+    const codeField = el("accessCode").closest("label") ? null : document.querySelector('.login-form label[for="accessCode"]');
+    if (codeField) codeField.style.display = "none";
+    el("accessCode").parentElement.classList.toggle("code-only", false);
+  }
   if (mode === "misconfigured") {
     el("loginScreen").classList.remove("hidden");
     el("appShell").classList.add("hidden");
@@ -233,6 +247,7 @@ async function boot() {
     state.mode = config.mode;
     state.calendarFeedEnabled = Boolean(config.calendarFeedEnabled);
     state.semanticSearch = Boolean(config.semanticSearch);
+    state.userAuth = Boolean(config.userAuth);
     el("telegramStatus").textContent = config.telegramConfigured ? "Bot connected" : "Ready to connect";
     el("telegramDot").classList.toggle("connected", config.telegramConfigured);
     setScreen({ mode: state.mode, authenticated: state.mode !== "shared" });
@@ -243,8 +258,10 @@ async function boot() {
       render();
     } else if (state.mode === "shared") {
       const session = await api("/api/session");
+      state.currentUser = session.user || null;
       setScreen({ mode: state.mode, authenticated: session.authenticated });
       if (session.authenticated) await loadSharedData();
+      if (session.authenticated) await maybeAcceptInviteFromUrl();
     } else {
       setScreen({ mode: state.mode, authenticated: false });
     }
@@ -262,8 +279,21 @@ async function boot() {
   }
 }
 
+async function maybeAcceptInviteFromUrl() {
+  const match = location.pathname.match(/^\/join\/([\w-]+)$/);
+  if (!match) return;
+  try {
+    const response = await api(`/api/invites/${encodeURIComponent(match[1])}/accept`, { method: "POST" });
+    await loadSharedData();
+    state.activeSpaceId = response.space?.id || state.activeSpaceId;
+    render();
+    history.replaceState(null, "", "/");
+    showToast(`You joined “${response.space?.name || "the space"}”.`);
+  } catch (error) { showToast(error.message); }
+}
+
 async function addItem(text, category, dueDate, recurrence, priority) {
-  const id = crypto.randomUUID();
+  const id = generateId();
   const item = { id, seriesId: recurrence === "none" ? null : id, spaceId: state.activeSpaceId, type: state.activeType, text, category: state.activeType === "shopping" ? category : "To-do", dueDate: dueDate || null, recurrence, priority: Number(priority), done: false, createdAt: new Date().toISOString() };
   if (state.mode === "shared") {
     const response = await api("/api/items", { method: "POST", body: JSON.stringify(item) });
@@ -288,7 +318,7 @@ async function toggleItem(id) {
   } else {
     item.done = true;
     item.completedAt = new Date().toISOString();
-    if (item.recurrence && item.recurrence !== "none") state.items.push({ ...item, id: crypto.randomUUID(), dueDate: nextOccurrence(item.dueDate, item.recurrence), done: false, completedAt: undefined, sourceCompletionId: item.id, createdAt: new Date().toISOString() });
+    if (item.recurrence && item.recurrence !== "none") state.items.push({ ...item, id: generateId(), dueDate: nextOccurrence(item.dueDate, item.recurrence), done: false, completedAt: undefined, sourceCompletionId: item.id, createdAt: new Date().toISOString() });
   }
   render();
 }
@@ -344,11 +374,11 @@ async function addSpace(name, icon, lifetime) {
     expiresAt = endOfDay.toISOString();
   }
   if (state.mode === "shared") {
-    const response = await api("/api/spaces", { method: "POST", body: JSON.stringify({ name, icon, expiresAt }) });
+    const response = await api("/api/spaces", { method: "POST", body: JSON.stringify({ name, icon, expiresAt, visibility: el("spaceVisibility")?.value || "private" }) });
     state.spaces.push(response.space);
     state.activeSpaceId = response.space.id;
   } else {
-    const space = { id: crypto.randomUUID(), name, icon, color: "lilac", temporary: Boolean(expiresAt), expiresAt };
+    const space = { id: generateId(), name, icon, color: "lilac", temporary: Boolean(expiresAt), expiresAt };
     state.spaces.push(space);
     state.activeSpaceId = space.id;
   }
@@ -490,6 +520,17 @@ document.addEventListener("click", async (event) => {
   if (event.target.closest("#clearDoneButton")) {
     try { await clearDone(); } catch (error) { showToast(error.message); }
   }
+  if (event.target.closest("#inviteButton")) {
+    try {
+      const response = await api(`/api/spaces/${encodeURIComponent(state.activeSpaceId)}/invite`, { method: "POST" });
+      try {
+        await navigator.clipboard.writeText(response.url);
+        showToast(`Invite link copied — valid for 7 days.`);
+      } catch {
+        showToast(response.url);
+      }
+    } catch (error) { showToast(error.message); }
+  }
   if (event.target.closest(".sidebar-toggle")) el("appShell").querySelector(".sidebar").classList.toggle("mobile-open");
   if (event.target.closest("#signOutButton")) {
     try {
@@ -544,9 +585,14 @@ el("loginForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   el("loginError").textContent = "";
   try {
-    await api("/api/session", { method: "POST", body: JSON.stringify({ code: el("accessCode").value }) });
+    const payload = state.userAuth && el("loginUsername").value.trim()
+      ? { username: el("loginUsername").value.trim(), password: el("loginPassword").value }
+      : { code: el("accessCode").value };
+    const response = await api("/api/session", { method: "POST", body: JSON.stringify(payload) });
+    state.currentUser = response.user || null;
     setScreen({ mode: "shared", authenticated: true });
     await loadSharedData();
+    await maybeAcceptInviteFromUrl();
   } catch (error) { el("loginError").textContent = error.message; }
 });
 
