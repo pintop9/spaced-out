@@ -17,7 +17,7 @@ const demoSeed = {
   ],
 };
 
-const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false };
+const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false, semanticSearch: false, searchTimer: null };
 const el = (id) => document.getElementById(id);
 const itemList = el("itemList");
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
@@ -100,7 +100,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = selected;
   localStorage.setItem("spaces-theme", selected);
   const dark = selected === "dark";
-  el("themeToggle").innerHTML = `<span aria-hidden="true">${dark ? "☀" : "☾"}</span>`;
+  el("themeToggle").innerHTML = Icon(dark ? "sun" : "moon", 17);
   el("themeToggle").setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
   el("themeToggle").title = dark ? "Switch to light mode" : "Switch to dark mode";
 }
@@ -130,9 +130,9 @@ function renderItems() {
   const visible = items.filter((item) => state.filter === "all" || (state.filter === "done" ? item.done : !item.done));
   itemList.innerHTML = visible.map((item) => `
     <article class="list-item ${item.done ? "done" : ""}" data-item-id="${escapeHtml(item.id)}">
-      <button class="check-button" type="button" data-action="toggle" aria-label="${item.done ? "Mark as not done" : "Mark done"}" aria-pressed="${Boolean(item.done)}">✓</button>
+      <button class="check-button" type="button" data-action="toggle" aria-label="${item.done ? "Mark as not done" : "Mark done"}" aria-pressed="${Boolean(item.done)}">${Icon("check", 14)}</button>
       <div class="item-main"><span class="item-text">${escapeHtml(item.text)}</span></div>
-      <div class="item-meta"><span class="priority-mark" data-priority="${item.priority || 4}" title="Priority ${item.priority || 4}"></span>${item.dueDate ? `<span class="item-due ${item.dueDate < localDateISO() && !item.done ? "overdue" : item.dueDate === localDateISO() ? "today" : ""}">◷ ${escapeHtml(formatDueDate(item.dueDate))}</span>` : ""}${item.recurrence && item.recurrence !== "none" ? `<span class="repeat-mark" title="Repeats ${escapeHtml(item.recurrence)}">↻</span>` : ""}${item.category ? `<span class="item-category" data-category="${escapeHtml(safeCategory(item.category))}">${escapeHtml(safeCategory(item.category))}</span>` : ""}<span class="item-time">${escapeHtml(formatRelative(item.createdAt))}</span><button class="edit-item" type="button" data-action="edit" aria-label="Edit ${escapeHtml(item.text)}">✎</button><button class="remove-item" type="button" data-action="remove" aria-label="Remove ${escapeHtml(item.text)}">×</button></div>
+      <div class="item-meta"><span class="priority-mark" data-priority="${item.priority || 4}" title="Priority ${item.priority || 4}"></span>${item.dueDate ? `<span class="item-due ${item.dueDate < localDateISO() && !item.done ? "overdue" : item.dueDate === localDateISO() ? "today" : ""}">${Icon("clock", 11)} ${escapeHtml(formatDueDate(item.dueDate))}</span>` : ""}${item.recurrence && item.recurrence !== "none" ? `<span class="repeat-mark" title="Repeats ${escapeHtml(item.recurrence)}">${Icon("rotate-cw", 11)}</span>` : ""}${item.category ? `<span class="item-category" data-category="${escapeHtml(safeCategory(item.category))}">${escapeHtml(safeCategory(item.category))}</span>` : ""}<span class="item-time">${escapeHtml(formatRelative(item.createdAt))}</span><button class="edit-item" type="button" data-action="edit" aria-label="Edit ${escapeHtml(item.text)}">${Icon("pencil", 14)}</button><button class="remove-item" type="button" data-action="remove" aria-label="Remove ${escapeHtml(item.text)}">${Icon("x", 15)}</button></div>
     </article>`).join("");
   el("emptyState").classList.toggle("hidden", visible.length > 0 || state.activeView === "calendar");
   itemList.classList.toggle("hidden", visible.length === 0 || state.activeView === "calendar");
@@ -232,6 +232,7 @@ async function boot() {
     const config = await api("/api/config");
     state.mode = config.mode;
     state.calendarFeedEnabled = Boolean(config.calendarFeedEnabled);
+    state.semanticSearch = Boolean(config.semanticSearch);
     el("telegramStatus").textContent = config.telegramConfigured ? "Bot connected" : "Ready to connect";
     el("telegramDot").classList.toggle("connected", config.telegramConfigured);
     setScreen({ mode: state.mode, authenticated: state.mode !== "shared" });
@@ -555,6 +556,83 @@ el("itemEditForm").addEventListener("submit", async (event) => {
 });
 
 el("moreButton").addEventListener("click", () => showToast("Tip: use spaces to keep different parts of life tidy."));
+
+function renderSearchResults(results, semantic, query) {
+  const container = el("searchResults");
+  if (!results.length) {
+    container.innerHTML = `<div class="search-empty">No matches for <em>${escapeHtml(query)}</em>.</div>`;
+    container.classList.remove("hidden");
+    return;
+  }
+  const spacesById = new Map(state.spaces.map((space) => [space.id, space]));
+  container.innerHTML = results.map((item) => {
+    const space = spacesById.get(item.spaceId);
+    const spaceLabel = space ? `<span class="search-space-tag" data-color="${escapeHtml(space.color || "mint")}">${escapeHtml(space.icon || "✦")} ${escapeHtml(space.name)}</span>` : "";
+    const scoreLabel = item.similarity !== undefined ? `<span class="search-score">${Math.round(item.similarity * 100)}%</span>` : "";
+    return `<article class="search-result-item ${item.done ? "done" : ""}" data-item-id="${escapeHtml(item.id)}" data-space-id="${escapeHtml(item.spaceId)}">
+      <button class="check-button" type="button" data-search-action="toggle" aria-label="${item.done ? "Mark as not done" : "Mark done"}" aria-pressed="${Boolean(item.done)}">✓</button>
+      <span class="item-text">${escapeHtml(item.text)}</span>
+      <span class="search-meta">${spaceLabel}${item.category ? `<span class="item-category" data-category="${escapeHtml(item.category)}">${escapeHtml(item.category)}</span>` : ""}${scoreLabel}</span>
+    </article>`;
+  }).join("");
+  const badge = semantic ? `<div class="search-header">Semantic results for <em>${escapeHtml(query)}</em> <span class="semantic-badge">✦ AI search</span></div>` : `<div class="search-header">Results for <em>${escapeHtml(query)}</em></div>`;
+  container.innerHTML = badge + container.innerHTML;
+  container.classList.remove("hidden");
+}
+
+async function runSearch(query) {
+  if (!query) {
+    el("searchResults").classList.add("hidden");
+    el("searchResults").innerHTML = "";
+    el("searchClear").classList.add("hidden");
+    return;
+  }
+  el("searchClear").classList.remove("hidden");
+  if (state.mode === "demo") {
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const results = state.items.filter((item) => tokens.every((token) => item.text.toLowerCase().includes(token))).slice(0, 20);
+    renderSearchResults(results, false, query);
+    return;
+  }
+  try {
+    const spaceId = el("searchText").dataset.scope === "space" ? state.activeSpaceId : "";
+    const response = await api(`/api/search?q=${encodeURIComponent(query)}${spaceId ? `&spaceId=${encodeURIComponent(spaceId)}` : ""}`);
+    renderSearchResults(response.results || [], Boolean(response.semantic), query);
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
+el("searchText").addEventListener("input", (event) => {
+  clearTimeout(state.searchTimer);
+  const query = event.target.value.trim();
+  if (!query) { el("searchResults").classList.add("hidden"); el("searchClear").classList.add("hidden"); return; }
+  state.searchTimer = setTimeout(() => runSearch(query), 280);
+});
+
+el("searchClear").addEventListener("click", () => {
+  el("searchText").value = "";
+  el("searchResults").classList.add("hidden");
+  el("searchResults").innerHTML = "";
+  el("searchClear").classList.add("hidden");
+  el("searchText").focus();
+});
+
+document.addEventListener("click", (event) => {
+  const action = event.target.closest("[data-search-action]");
+  if (action && action.dataset.searchAction === "toggle") {
+    const article = action.closest("[data-item-id]");
+    if (!article) return;
+    const itemId = article.dataset.itemId;
+    toggleItem(itemId).then(() => {
+      const liveItem = state.items.find((item) => item.id === itemId);
+      if (liveItem) {
+        article.classList.toggle("done", liveItem.done);
+        action.setAttribute("aria-pressed", String(liveItem.done));
+      }
+    }).catch((error) => showToast(error.message));
+  }
+});
 applyTheme(localStorage.getItem("spaces-theme") || "light");
 boot();
 setInterval(() => {

@@ -1,8 +1,19 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+try {
+  const envFile = readFileSync(new URL("./.env", import.meta.url), "utf8");
+  for (const line of envFile.split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?([\w.]+)\s*=\s*(.*)\s*$/);
+    if (match && process.env[match[1]] === undefined) process.env[match[1]] = match[2].replace(/^['"]|['"]$/g, "");
+  }
+} catch {}
+
+const db = process.env.DATABASE_URL ? await import("./database.js") : null;
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(root, "public");
@@ -70,7 +81,7 @@ function initialStore() {
   return { spaces: structuredClone(seededSpaces), items: structuredClone(seededItems), processedMessageIds: [] };
 }
 
-async function readStore() {
+async function readJsonStore() {
   try {
     return JSON.parse(await readFile(dataFile, "utf8"));
   } catch (error) {
@@ -82,9 +93,15 @@ async function readStore() {
   }
 }
 
+async function readStore() {
+  if (db) return db.readStore();
+  return readJsonStore();
+}
+
 function updateStore(mutator) {
   const operation = writeQueue.then(async () => {
-    const store = await readStore();
+    if (db) return db.updateStore(mutator);
+    const store = await readJsonStore();
     const result = await mutator(store);
     await mkdir(dataDir, { recursive: true });
     const tempFile = `${dataFile}.${process.pid}.tmp`;
@@ -483,6 +500,7 @@ async function apiRoute(req, res, url) {
       mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
       whatsappConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_ALLOWED_NUMBERS),
       telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_WEBHOOK_SECRET && process.env.TELEGRAM_SPACE_BY_CHAT),
+      semanticSearch: Boolean(db),
       calendarFeedEnabled: Boolean(sharedMode && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
     });
     return;
@@ -584,6 +602,22 @@ async function apiRoute(req, res, url) {
       if (!spaceId) return json(res, 400, { error: "spaceId is required." });
       const store = await readStore();
       json(res, 200, { items: store.items.filter((item) => item.spaceId === spaceId) });
+      return;
+    }
+    if (pathname === "/api/search" && req.method === "GET") {
+      const query = (url.searchParams.get("q") || "").trim().slice(0, 180);
+      if (!query) return json(res, 400, { error: "A search query is required." });
+      const spaceId = url.searchParams.get("spaceId");
+      if (db) {
+        json(res, 200, { results: await db.searchItems(query, spaceId), semantic: true });
+        return;
+      }
+      const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const store = await readStore();
+      const results = store.items
+        .filter((item) => (!spaceId || item.spaceId === spaceId) && tokens.every((token) => item.text.toLowerCase().includes(token)))
+        .slice(0, 20);
+      json(res, 200, { results, semantic: false });
       return;
     }
     if (pathname === "/api/items" && req.method === "POST") {
@@ -689,7 +723,7 @@ async function staticFile(req, res, pathname) {
   }
   try {
     const body = await readFile(filename);
-    const contentTypes = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml" };
+    const contentTypes = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".webmanifest": "application/manifest+json; charset=utf-8", ".png": "image/png" };
     res.writeHead(200, { "content-type": contentTypes[path.extname(filename)] || "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-cache" });
     res.end(req.method === "HEAD" ? undefined : body);
   } catch (error) {
@@ -715,6 +749,15 @@ const server = createServer(async (req, res) => {
 });
 
 const port = Number(process.env.PORT || 3000);
+if (db) {
+  try {
+    await db.initDatabase(await readJsonStore());
+    console.info("Shared storage is served by Postgres with pgvector semantic search.");
+  } catch (error) {
+    console.error("Postgres setup failed:", error.message);
+    process.exit(1);
+  }
+}
 server.listen(port, () => {
   console.info(`Spaces is running at http://localhost:${port}`);
   if (misconfigured) console.warn("Shared mode needs both APP_ACCESS_CODE and SESSION_SECRET.");
