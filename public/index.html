@@ -3,225 +3,152 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#f5f4ef" />
-    <meta name="description" content="Keep the small things moving together." />
-    <title>Spaces — shared lists</title>
+    <meta name="theme-color" content="#0b0a1f" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="description" content="Private and shared lists, each in its own space." />
+    <title>Spaced Out</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="manifest" href="/manifest.json" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-    <meta name="apple-mobile-web-app-title" content="Spaces" />
-    <link rel="apple-touch-icon" href="/icons/icon-512.svg" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Spaced Out" />
+    <link rel="apple-touch-icon" href="/icons/icon-180.png" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <div id="loginScreen" class="login-screen hidden">
-      <div class="login-card">
-        <div class="brand-mark brand-mark-large">S</div>
-        <p class="eyebrow">YOUR SHARED SPACE</p>
-        <h1>Good to have you here.</h1>
-        <p class="muted">Enter the shared access code to open your lists.</p>
-        <form id="loginForm" class="login-form">
-          <label for="accessCode">Access code</label>
-          <input id="accessCode" name="code" type="password" autocomplete="current-password" placeholder="Enter your code" required />
-          <div id="loginUsernameField" class="hidden">
-            <label for="loginUsername">Username</label>
-            <input id="loginUsername" name="username" type="text" autocomplete="username" placeholder="Your username" />
-            <label for="loginPassword">Password</label>
-            <input id="loginPassword" name="password" type="password" autocomplete="current-password" placeholder="Your password" />
-          </div>
-          <button class="button button-primary" type="submit">Open Spaces <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button>
-          <p id="loginError" class="form-error" role="alert"></p>
-        </form>
-      </div>
-      <div class="login-note">A little more organized, together.</div>
-    </div>
+    <div class="night-sky" aria-hidden="true"><i class="stars stars-far"></i><i class="stars stars-near"></i><i class="comet"></i></div>
 
-    <div id="appShell" class="app-shell hidden">
-      <aside class="sidebar">
-        <div class="brand-row">
-          <div class="brand-mark">S</div>
-          <div><div class="brand-name">spaces</div><div class="brand-caption">life, in sync</div></div>
-          <button class="icon-button sidebar-toggle" type="button" aria-label="Toggle sidebar"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/></svg></button>
+    <main id="loginScreen" class="login hidden">
+      <img class="login-logo" src="/favicon.svg" alt="" width="84" height="84" />
+      <h1>Spaced Out</h1>
+      <p class="login-lead" id="loginLead">Your lists, in their own orbit.</p>
+      <form id="loginForm" class="card login-card">
+        <div id="loginTabs" class="segments" role="group" aria-label="Sign in or create an account">
+          <button type="button" class="segment active" data-login="signin" aria-pressed="true">Sign in</button>
+          <button type="button" class="segment" data-login="signup" aria-pressed="false">New account</button>
         </div>
-
-        <div class="workspace-label">YOUR SPACES <span id="spaceCount">0</span></div>
-        <nav id="spaceNav" class="space-nav" aria-label="Spaces"></nav>
-        <button id="addSpaceButton" class="add-space-button" type="button"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg> Add a tab</button>
-        <button id="archivedTabsButton" class="archived-tabs-button" type="button" aria-expanded="false"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span id="archivedTabsLabel">Past day tabs</span><span id="archivedTabsCount" class="archived-count">0</span></button>
-
-        <div class="sidebar-bottom">
-          <div class="sync-card">
-            <div class="sync-icon"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></div>
-            <div class="sync-copy"><strong>Telegram bot</strong><span id="telegramStatus">Ready to connect</span></div>
-            <span id="telegramDot" class="status-dot"></span>
-          </div>
-          <button id="signOutButton" class="signout-button hidden" type="button">Sign out</button>
-          <div class="profile-row">
-            <div class="avatar">Y</div>
-            <div class="profile-copy"><strong>Your household</strong><span id="storageMode">Private demo</span></div>
-            <span class="more-dots"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg></span>
-          </div>
+        <div id="accountFields" class="fields">
+          <label class="field"><span>Your name</span><input id="loginName" type="text" maxlength="40" autocomplete="username" autocapitalize="words" spellcheck="false" dir="auto" /></label>
+          <label class="field"><span id="passwordLabel">Password</span><input id="loginPassword" type="password" autocomplete="current-password" /></label>
         </div>
-      </aside>
+        <label id="codeField" class="field hidden"><span id="codeLabel">Access code</span><input id="accessCode" type="password" autocomplete="off" /></label>
+        <p id="loginError" class="form-error" role="alert"></p>
+        <button id="loginSubmit" class="button primary wide" type="submit">Sign in</button>
+      </form>
+    </main>
 
-      <main class="main-content">
-        <header class="topbar">
-          <div class="breadcrumbs"><span>Spaces</span><span class="crumb-slash">/</span><strong id="currentSpaceCrumb">Home</strong></div>
-          <div class="topbar-actions">
-            <div class="today-chip"><span class="today-spark"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg></span><span id="todayLabel">Today</span></div>
-            <button id="calendarSyncButton" class="button button-quiet calendar-sync-button" type="button"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="4" rx="2" ry="2"/><line x1="16" x2="16" y1="2" y2="6"/><line x1="8" x2="8" y1="2" y2="6"/><line x1="3" x2="21" y1="10" y2="10"/></svg> Calendar sync</button>
-            <button id="themeToggle" class="theme-toggle" type="button" aria-label="Switch to dark mode" title="Switch to dark mode"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg></button>
-            <button class="avatar avatar-small" type="button" aria-label="Your profile">Y</button>
-          </div>
-        </header>
+    <div id="appShell" class="shell hidden">
+      <header class="topbar">
+        <a class="brand" href="/"><img src="/favicon.svg" alt="" width="34" height="34" /><span>Spaced Out</span></a>
+        <button id="searchButton" class="round" type="button" aria-label="Search" data-icon="search"></button>
+        <button id="accountButton" class="avatar" type="button" aria-label="Your account"></button>
+      </header>
 
-        <section class="welcome-row">
-          <div>
-            <p class="eyebrow" id="dateLabel">MONDAY, NOVEMBER 30</p>
-            <h1>Make room for <span>what matters.</span></h1>
-            <p class="welcome-subtitle">One little list at a time. Everything in its place.</p>
-          </div>
-          <div class="welcome-decoration" aria-hidden="true"><span class="deco-sun">✳</span><span class="deco-orbit orbit-one"></span><span class="deco-orbit orbit-two"></span></div>
+      <nav class="spaces" aria-label="Spaces">
+        <div id="spaceNav" class="space-list"></div>
+      </nav>
+
+      <main class="content">
+        <section id="searchPanel" class="search hidden" aria-label="Search">
+          <div class="search-box"><span data-icon="search"></span><input id="searchText" type="search" maxlength="180" autocomplete="off" dir="auto" placeholder="Search all your spaces" aria-label="Search all your spaces" /><button id="searchClose" class="text-button" type="button">Cancel</button></div>
+          <div id="searchResults" class="items" aria-live="polite"></div>
         </section>
 
-        <div class="content-grid">
-          <section class="list-panel" aria-labelledby="listTitle">
-            <div class="panel-topline">
-              <div class="list-switcher" role="tablist" aria-label="List type">
-                <button class="list-tab active" type="button" role="tab" aria-selected="true" data-type="todo"><span class="tab-icon"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 17 2 2 4-4M3 7l2 2 4-4M13 6h8M13 12h8M13 18h8"/></svg></span> To-dos <span class="tab-count" id="todoCount">0</span></button>
-                <button class="list-tab" type="button" role="tab" aria-selected="false" data-type="shopping"><span class="tab-icon"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 11 4-7M19 11l-4-7M2 11h20M6.5 19.5 7 13h10l.5 6.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1Z"/></svg></span> Groceries <span class="tab-count" id="shoppingCount">0</span></button>
-              </div>
-              <div class="view-switcher" role="group" aria-label="View">
-                <button class="view-button active" type="button" data-view="list"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="7" x="3" y="3" rx="1"/><rect width="18" height="7" x="3" y="14" rx="1"/></svg> <span>List</span></button>
-                <button class="view-button" type="button" data-view="calendar"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="1"/><path d="M9 3v18M15 3v18"/></svg> <span>Calendar</span></button>
-              </div>
-              <button id="moreButton" class="icon-button more-button" type="button" aria-label="More options"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg></button>
+        <div id="spacePanel">
+          <div class="space-head">
+            <div class="space-title"><h1 id="spaceTitle" dir="auto"></h1><p id="spaceSubtitle"></p></div>
+            <button id="spaceMenuButton" class="round" type="button" aria-label="Space options" data-icon="more-horizontal"></button>
+          </div>
+
+          <div class="switches">
+            <div class="segments" role="group" aria-label="List">
+              <button class="segment" type="button" data-type="todo">To-dos <b id="todoCount"></b></button>
+              <button class="segment" type="button" data-type="shopping">Groceries <b id="shoppingCount"></b></button>
             </div>
+            <button id="calendarButton" class="round" type="button" aria-label="Calendar" aria-pressed="false" data-icon="calendar"></button>
+          </div>
 
-            <div class="list-heading-row">
-              <div><div class="list-title-kicker" id="listKicker">YOUR DAY, GENTLY ORGANIZED</div><h2 id="listTitle">A few things to do</h2></div>
-              <div class="progress-ring" id="progressRing"><span id="progressPercent">0%</span></div>
+          <form id="addItemForm" class="add card">
+            <div class="add-row">
+              <input id="newItemText" type="text" maxlength="180" autocomplete="off" enterkeyhint="done" dir="auto" aria-label="New item" required />
+              <button class="add-button" type="submit" aria-label="Add" data-icon="plus"></button>
             </div>
-
-            <form id="addItemForm" class="add-item-form">
-              <span class="add-plus" aria-hidden="true"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5v14"/></svg></span>
-              <input id="newItemText" type="text" maxlength="180" autocomplete="off" placeholder="Add a task…" aria-label="New list item" required />
-              <select id="categorySelect" class="category-select" aria-label="Grocery category">
-                <option>Produce</option><option>Dairy &amp; alternatives</option><option>Pantry</option><option>Snacks</option><option>Household</option><option>Other</option>
-              </select>
-              <button class="add-submit" type="submit">Add <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button>
-            </form>
-
-            <div class="add-options" aria-label="Task options">
-              <label class="option-field"><span>Due date</span><input id="newDueDate" type="date" /></label>
-              <label class="option-field"><span>Repeat</span><select id="newRecurrence"><option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select></label>
-              <label class="option-field priority-option"><span>Priority</span><select id="newPriority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></label>
+            <div class="chips">
+              <label class="chip" id="dueChip"><span data-icon="calendar"></span><span id="dueText">Due date</span><input id="newDueDate" type="date" aria-label="Due date" /></label>
+              <label class="chip todo-only" id="repeatChip"><span data-icon="rotate-cw"></span><span id="repeatText">Repeat</span><select id="newRecurrence" aria-label="Repeat"><option value="none">Doesn’t repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select></label>
+              <label class="chip todo-only" id="priorityChip"><span data-icon="flag"></span><span id="priorityText">Priority</span><select id="newPriority" aria-label="Priority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></label>
+              <label class="chip shopping-only" id="categoryChip"><span data-icon="shopping-basket"></span><span id="categoryText">Aisle</span><select id="categorySelect" aria-label="Aisle"><option value="Other">Other</option><option>Produce</option><option value="Dairy &amp; alternatives">Dairy</option><option>Pantry</option><option>Snacks</option><option>Household</option></select></label>
             </div>
+          </form>
 
-            <form id="searchForm" class="search-form">
-              <span class="search-spark" aria-hidden="true"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
-              <input id="searchText" type="search" maxlength="180" autocomplete="off" placeholder="Search every tab — try “cleaning stuff”…" aria-label="Search list items" />
-              <button class="search-clear hidden" id="searchClear" type="button" aria-label="Clear search"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-            </form>
-            <div id="searchResults" class="search-results hidden" aria-live="polite"></div>
-
-            <div id="listControls" class="list-controls">
-              <div id="filterTabs" class="filter-tabs" role="group" aria-label="Filter list items">
-                <button class="filter-tab active" type="button" data-filter="open">To do</button>
-                <button class="filter-tab" type="button" data-filter="all">All <span id="allCount">0</span></button>
-                <button class="filter-tab" type="button" data-filter="done">Done</button>
-              </div>
-              <button id="clearDoneButton" class="clear-done" type="button">Clear completed</button>
-            </div>
-
-            <section id="calendarView" class="calendar-view hidden" aria-label="Task calendar">
-              <div class="calendar-heading"><div><span class="list-title-kicker">UPCOMING</span><h3 id="calendarMonthLabel">December 2026</h3></div><div class="calendar-nav"><button id="previousMonth" type="button" aria-label="Previous month">←</button><button id="nextMonth" type="button" aria-label="Next month">→</button></div></div>
-              <div class="calendar-weekdays" aria-hidden="true"><span>MON</span><span>TUE</span><span>WED</span><span>THU</span><span>FRI</span><span>SAT</span><span>SUN</span></div>
-              <div id="calendarGrid" class="calendar-grid"></div>
-              <p class="calendar-footnote">Select a day to add its date to a new task.</p>
-            </section>
-
-            <div id="itemList" class="item-list" aria-live="polite"></div>
-            <div id="emptyState" class="empty-state hidden"><span class="empty-illustration">✳</span><strong>Nothing on the list.</strong><span>Add the first one and let it go from there.</span></div>
-            <div class="list-footer"><span><span class="footer-check"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span> A little progress is still progress.</span><span id="remainingLabel">0 items left</span></div>
+          <section id="calendarView" class="calendar card hidden" aria-label="Calendar">
+            <div class="calendar-head"><h2 id="calendarMonthLabel"></h2><button id="previousMonth" class="round small" type="button" aria-label="Previous month" data-icon="chevron-left"></button><button id="nextMonth" class="round small" type="button" aria-label="Next month" data-icon="chevron-right"></button></div>
+            <div id="calendarWeekdays" class="calendar-row weekdays" aria-hidden="true"></div>
+            <div id="calendarGrid" class="calendar-row"></div>
           </section>
+          <h2 id="dayTitle" class="group-title hidden"></h2>
 
-          <aside class="right-rail">
-            <div class="tip-card">
-              <div class="tip-header"><span class="tip-spark">✦</span><span>THE LITTLE THINGS</span></div>
-              <h3>Small steps<br />add up.</h3>
-              <p>Keep the list light. You can always add more as life happens.</p>
-              <div class="tip-doodle" aria-hidden="true">↗</div>
-            </div>
+          <div id="itemList" class="items"></div>
+          <div id="emptyState" class="empty hidden">
+            <svg viewBox="0 0 160 110" width="160" height="110" aria-hidden="true"><defs><radialGradient id="eg" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#c9b8ff"/><stop offset=".55" stop-color="#7d5cff"/><stop offset="1" stop-color="#2c1a74"/></radialGradient></defs><path d="M22 74C6 90 44 86 92 62s66-48 42-46" fill="none" stroke="#ffb86b" stroke-width="4" stroke-linecap="round" opacity=".55"/><circle cx="80" cy="54" r="31" fill="url(#eg)"/><path d="M22 74c14 8 60-8 92-30 20-14 28-26 20-28" fill="none" stroke="#ffb86b" stroke-width="4" stroke-linecap="round"/><g fill="#fff"><circle cx="24" cy="24" r="1.6"/><circle cx="140" cy="76" r="1.6"/><circle cx="118" cy="96" r="1.2"/><circle cx="50" cy="12" r="1.2"/></g></svg>
+            <strong id="emptyTitle"></strong><span id="emptyText"></span>
+          </div>
 
-            <div class="rail-card space-summary-card">
-              <div class="rail-title-row"><span class="rail-icon"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg></span><span>IN THIS SPACE</span></div>
-              <div class="space-summary"><strong id="summarySpaceName">Home</strong><span id="summarySpaceCounts">0 to-dos · 0 groceries</span></div>
-              <button id="inviteButton" class="invite-button hidden" type="button">Invite with a link</button>
-              <div class="summary-divider"></div>
-              <div class="shared-with"><div class="avatar-stack"><span class="mini-avatar mini-a">Y</span><span class="mini-avatar mini-b">+</span></div><span>Shared with your people</span></div>
-            </div>
-
-            <div class="whatsapp-card">
-              <div class="wa-top"><span class="wa-logo"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></span><span class="wa-pill">OPTIONAL INTEGRATION</span></div>
-              <h3>List it from<br />Telegram.</h3>
-              <p>Message your bot to add tasks, check groceries, and get updates when a list changes.</p>
-              <div class="wa-command"><span>Try</span><code>shop add oat milk</code></div>
-              <a href="https://core.telegram.org/bots" target="_blank" rel="noreferrer">How to connect <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></a>
-            </div>
-          </aside>
+          <section id="doneSection" class="done-section hidden">
+            <div class="done-head"><button id="doneToggle" class="text-button" type="button" aria-expanded="false" aria-controls="doneList"><span data-icon="chevron-right"></span><span id="doneLabel"></span></button><button id="clearDoneButton" class="text-button quiet" type="button">Clear</button></div>
+            <div id="doneList" class="items hidden"></div>
+          </section>
         </div>
-        <footer class="page-footer"><span>Made for the everyday bits.</span><span><span class="footer-leaf">✿</span> Take a breath. You're right on time.</span></footer>
       </main>
     </div>
 
-    <dialog id="spaceDialog" class="space-dialog">
-      <form id="spaceForm" method="dialog">
-        <div class="dialog-top"><div><p class="eyebrow">MAKE A LITTLE ROOM</p><h2>Add a tab</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
-        <label for="spaceName">Tab name</label>
-        <input id="spaceName" name="name" maxlength="40" placeholder="e.g. Family, Cabin, Studio" required />
-        <label for="spaceIcon">Choose a symbol</label>
-        <select id="spaceIcon" name="icon"><option>⌂</option><option>✦</option><option>♡</option><option>✿</option><option>▤</option><option>☀</option></select>
-        <label for="spaceLifetime">Keep this tab</label>
-        <select id="spaceLifetime" name="lifetime"><option value="permanent">Until I remove it</option><option value="today">For today only</option></select>
-        <label for="spaceVisibility">Who can join</label>
-        <select id="spaceVisibility" name="visibility"><option value="private">Private — invite only</option><option value="public">Public — anyone with the link can join</option></select>
-        <p class="temporary-tab-note">Today-only tabs move to Past day tabs at midnight. Their lists stay saved and can be restored.</p>
-        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Create tab <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button></div>
+    <dialog id="spaceDialog" class="sheet">
+      <form id="spaceForm">
+        <div class="sheet-head"><h2>New space</h2><button class="round small" type="button" data-close aria-label="Close" data-icon="x"></button></div>
+        <label class="field"><span>Name</span><input id="spaceName" maxlength="40" dir="auto" autocomplete="off" placeholder="Holiday, Cabin, Garden…" required /></label>
+        <fieldset class="choices"><legend>Who sees it</legend>
+          <label class="choice"><input type="radio" name="visibility" value="private" checked /><span data-icon="lock"></span><span><b>Just me</b><small>Nobody else can open it</small></span></label>
+          <label class="choice"><input type="radio" name="visibility" value="public" /><span data-icon="users"></span><span><b>Shared</b><small>Everyone here sees it and adds to it</small></span></label>
+        </fieldset>
+        <fieldset class="planet-picker"><legend>Planet</legend><div id="planetPicker"></div></fieldset>
+        <label class="toggle"><span><b>Only for today</b><small>Put away at midnight; you can bring it back</small></span><input id="spaceToday" type="checkbox" /></label>
+        <button class="button primary wide" type="submit">Create space</button>
       </form>
     </dialog>
 
-    <dialog id="itemDialog" class="space-dialog">
+    <dialog id="itemDialog" class="sheet">
       <form id="itemEditForm">
-        <input id="editItemId" type="hidden" />
-        <div class="dialog-top"><div><p class="eyebrow">MAKE IT FIT YOUR DAY</p><h2>Edit task</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
-        <label for="editText">Task</label><input id="editText" maxlength="180" required />
-        <div class="dialog-field-grid"><div><label for="editDueDate">Due date</label><input id="editDueDate" type="date" /></div><div><label for="editPriority">Priority</label><select id="editPriority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></div></div>
-        <label for="editRecurrence">Repeat</label><select id="editRecurrence"><option value="none">Does not repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select>
-        <div class="dialog-actions"><button class="button button-quiet" type="button" data-close-dialog>Cancel</button><button class="button button-primary" type="submit">Save changes <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10M7 17 17 7"/></svg></button></div>
+        <div class="sheet-head"><h2>Edit</h2><button class="round small" type="button" data-close aria-label="Close" data-icon="x"></button></div>
+        <label class="field"><span>What</span><input id="editText" maxlength="180" dir="auto" autocomplete="off" required /></label>
+        <div class="field-pair">
+          <label class="field"><span>Due date</span><input id="editDueDate" type="date" /></label>
+          <label class="field"><span>Priority</span><select id="editPriority"><option value="4">Normal</option><option value="3">High</option><option value="2">Urgent</option><option value="1">Critical</option></select></label>
+        </div>
+        <label class="field"><span>Repeat</span><select id="editRecurrence"><option value="none">Doesn’t repeat</option><option value="daily">Every day</option><option value="weekdays">Every weekday</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select></label>
+        <p id="editInfo" class="hint"></p>
+        <div class="sheet-actions"><button id="deleteItem" class="button danger" type="button">Delete</button><button class="button primary" type="submit">Save</button></div>
       </form>
     </dialog>
 
-    <dialog id="calendarDialog" class="space-dialog calendar-dialog">
-      <div class="dialog-top"><div><p class="eyebrow">YOUR TASKS, WHERE YOU NEED THEM</p><h2>Calendar sync</h2></div><button class="icon-button" type="button" data-close-dialog aria-label="Close"><svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
-      <p class="calendar-dialog-copy">Download a calendar snapshot, or subscribe to a private link so your calendar app can refresh the open tasks automatically.</p>
-      <p id="calendarFeedInfo" class="calendar-feed-info">In demo mode, you can download a snapshot. Enable shared mode and set a private calendar token to subscribe from your calendar app.</p>
-      <div id="feedLinkSection" class="feed-link-section hidden"><label for="calendarFeedUrl">Private calendar feed</label><div class="feed-link-row"><input id="calendarFeedUrl" readonly /><button id="copyFeedUrl" class="button button-primary" type="button">Copy</button></div><p class="security-note">Anyone with this link can read the open tasks in your spaces. Keep it private.</p></div>
-      <div class="calendar-dialog-actions"><button id="downloadCalendar" class="button button-primary" type="button">Download .ics <svg class="lucide" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg></button><button class="button button-quiet" type="button" data-close-dialog>Done</button></div>
-      <p class="calendar-sync-note">Calendar subscriptions are read-only; edits made in a calendar app won’t change your Spaces lists.</p>
+    <dialog id="spaceMenu" class="sheet">
+      <form id="renameForm">
+        <div class="sheet-head"><h2>This space</h2><button class="round small" type="button" data-close aria-label="Close" data-icon="x"></button></div>
+        <label class="field"><span>Name</span><input id="renameText" maxlength="40" dir="auto" autocomplete="off" required /></label>
+        <p id="spaceMenuInfo" class="hint"></p>
+        <div class="sheet-actions"><button id="deleteSpace" class="button danger" type="button">Delete space</button><button class="button primary" type="submit">Save</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="accountDialog" class="sheet">
+      <div class="sheet-head"><h2 id="accountName" dir="auto"></h2><button class="round small" type="button" data-close aria-label="Close" data-icon="x"></button></div>
+      <div id="pastSpaces"></div>
+      <button id="downloadCalendar" class="button wide" type="button">Download my dates for the calendar</button>
+      <button id="signOutButton" class="button wide" type="button">Sign out</button>
     </dialog>
 
     <div id="toast" class="toast" role="status"></div>
     <script src="/icons.js" defer></script>
     <script src="/app.js" defer></script>
-    <script>
-      if ("serviceWorker" in navigator) {
-        window.addEventListener("load", () => {
-          navigator.serviceWorker.register("/sw.js").catch(() => {});
-        });
-      }
-    </script>
   </body>
 </html>

@@ -1,15 +1,15 @@
 {
-  "name": "Spaces — shared lists",
-  "short_name": "Spaces",
-  "description": "Shared to-do and grocery lists with spaces, due dates, and reminders.",
+  "name": "Spaced Out",
+  "short_name": "Spaced Out",
+  "description": "Private and shared lists, each in its own space.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "orientation": "portrait-primary",
-  "background_color": "#f5f4ef",
-  "theme_color": "#f5f4ef",
+  "background_color": "#0b0a1f",
+  "theme_color": "#0b0a1f",
   "icons": [
-    { "src": "/icons/icon-512.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "any" },
-    { "src": "/icons/icon-512.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "maskable" }
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }

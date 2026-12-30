@@ -1,687 +1,486 @@
-const storageKey = "spaces-list-demo-v1";
-function generateId() {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
-  return ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, c =>
-    (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16));
-}
-function localDateISO(offset = 0) { const date = new Date(); date.setDate(date.getDate() + offset); return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; }
-const demoSeed = {
-  spaces: [
-    { id: "home", name: "Home", icon: "⌂", color: "mint" },
-    { id: "weekend", name: "Weekend trip", icon: "✦", color: "peach" },
-    { id: "work", name: "Work", icon: "▤", color: "lilac" },
-  ],
-  items: [
-    { id: "task-1", spaceId: "home", type: "todo", text: "Plan dinners for the week", category: "Personal", dueDate: localDateISO(), priority: 2, recurrence: "none", done: false, createdAt: "2026-11-30T08:15:00.000Z" },
-    { id: "task-2", spaceId: "home", type: "todo", text: "Water the plants", category: "Home", dueDate: localDateISO(1), priority: 4, recurrence: "weekly", done: false, createdAt: "2026-11-30T08:30:00.000Z" },
-    { id: "task-3", spaceId: "home", type: "todo", text: "Book a table for Friday", category: "Personal", dueDate: localDateISO(-1), priority: 4, recurrence: "none", done: true, createdAt: "2026-11-29T12:00:00.000Z" },
-    { id: "shop-1", spaceId: "home", type: "shopping", text: "Cherry tomatoes", category: "Produce", dueDate: localDateISO(), priority: 3, recurrence: "none", done: false, createdAt: "2026-11-30T08:10:00.000Z" },
-    { id: "shop-2", spaceId: "home", type: "shopping", text: "Oat milk", category: "Dairy & alternatives", done: false, createdAt: "2026-11-30T08:20:00.000Z" },
-    { id: "shop-3", spaceId: "home", type: "shopping", text: "Dish soap", category: "Household", done: false, createdAt: "2026-11-30T08:25:00.000Z" },
-    { id: "shop-4", spaceId: "weekend", type: "shopping", text: "Trail mix", category: "Snacks", done: false, createdAt: "2026-11-29T16:10:00.000Z" },
-  ],
+const el = (id) => document.getElementById(id);
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const PLANETS = ["violet", "mint", "peach", "sky", "rose", "gold"];
+const PRIORITY = { 1: "Critical", 2: "Urgent", 3: "High" };
+const REPEAT = { daily: "Every day", weekdays: "Weekdays", weekly: "Every week", monthly: "Every month" };
+const AISLES = ["Produce", "Dairy & alternatives", "Pantry", "Snacks", "Household", "Other"];
+const REFRESH_MS = 15_000;
+
+const state = {
+  accounts: true, user: null, spaces: [], items: [], signedIn: false,
+  spaceId: localStorage.getItem("spaced-out-space") || "home", type: "todo",
+  calendar: false, month: null, day: null, showDone: false,
+  signup: false, editing: null, changes: 0, pending: 0, planet: PLANETS[0], toastTimer: null,
 };
 
-const state = { mode: "demo", spaces: [], items: [], activeSpaceId: "home", activeType: "todo", activeView: "list", calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1), filter: "open", busy: false, toastTimer: null, calendarFeedEnabled: false, showArchivedTabs: false, semanticSearch: false, searchTimer: null, userAuth: false, currentUser: null };
-const el = (id) => document.getElementById(id);
-const itemList = el("itemList");
-const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
-
-function demoState() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(storageKey));
-    if (saved?.spaces?.length && Array.isArray(saved.items)) return saved;
-  } catch {}
-  return structuredClone(demoSeed);
+// ── Dates ───────────────────────────────────────────────────────────────────
+const pad = (number) => String(number).padStart(2, "0");
+const dateKey = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+function dayFromToday(offset = 0) { const date = new Date(); date.setDate(date.getDate() + offset); return dateKey(date); }
+function formatDay(key, long = false) {
+  if (key === dayFromToday()) return "Today";
+  if (key === dayFromToday(1)) return "Tomorrow";
+  if (key === dayFromToday(-1)) return "Yesterday";
+  return new Intl.DateTimeFormat("en-GB", long ? { weekday: "long", day: "numeric", month: "long" } : { weekday: "short", day: "numeric", month: "short" }).format(new Date(`${key}T12:00:00`));
 }
 
-function saveDemo() {
-  if (state.mode === "demo") localStorage.setItem(storageKey, JSON.stringify({ spaces: state.spaces, items: state.items }));
-}
-
+// ── Server ──────────────────────────────────────────────────────────────────
 async function api(path, options = {}) {
-  const response = await fetch(path, { ...options, headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) }, credentials: "same-origin" });
-  let payload = {};
-  try { payload = await response.json(); } catch {}
-  if (!response.ok) throw new Error(payload.error || "Something went wrong. Please try again.");
-  return payload;
-}
-
-function spaceHasExpired(space) { return Boolean(space.expiresAt && Date.now() >= new Date(space.expiresAt).getTime()); }
-function activeSpace() {
-  const current = state.spaces.find((space) => space.id === state.activeSpaceId);
-  if (current && (!spaceHasExpired(current) || state.showArchivedTabs)) return current;
-  return state.spaces.find((space) => !spaceHasExpired(space)) || state.spaces[0];
-}
-function currentItems(type = state.activeType) { return state.items.filter((item) => item.spaceId === state.activeSpaceId && item.type === type); }
-function openItems(type = state.activeType) { return currentItems(type).filter((item) => !item.done); }
-
-function showToast(message) {
-  const toast = el("toast");
-  toast.textContent = message;
-  toast.classList.add("visible");
-  clearTimeout(state.toastTimer);
-  state.toastTimer = setTimeout(() => toast.classList.remove("visible"), 2400);
-}
-
-function formatRelative(dateValue) {
-  if (!dateValue) return "";
-  const date = new Date(dateValue);
-  if (Number.isNaN(date.valueOf())) return "";
-  const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-  if (date.toDateString() === today.toDateString()) return "Today";
-  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
-}
-
-function formatDueDate(dateValue) {
-  if (!dateValue) return "";
-  const today = localDateISO();
-  const tomorrow = localDateISO(1);
-  if (dateValue < today) return `Overdue · ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(`${dateValue}T12:00:00`))}`;
-  if (dateValue === today) return "Today";
-  if (dateValue === tomorrow) return "Tomorrow";
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(`${dateValue}T12:00:00`));
-}
-
-function nextOccurrence(dateValue, recurrence) {
-  const date = new Date(`${dateValue || localDateISO()}T12:00:00`);
-  if (recurrence === "daily") date.setDate(date.getDate() + 1);
-  if (recurrence === "weekdays") { do { date.setDate(date.getDate() + 1); } while ([0, 6].includes(date.getDay())); }
-  if (recurrence === "weekly") date.setDate(date.getDate() + 7);
-  if (recurrence === "monthly") {
-    const day = date.getDate();
-    date.setDate(1);
-    date.setMonth(date.getMonth() + 1);
-    date.setDate(Math.min(day, new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()));
+  const changing = Boolean(options.method);
+  if (changing) { state.pending++; state.changes++; }
+  try {
+    let response;
+    try {
+      response = await fetch(path, { ...options, headers: options.body ? { "content-type": "application/json" } : {}, credentials: "same-origin" });
+    } catch { throw new Error("No connection. Try again in a moment."); }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (response.status === 401 && state.signedIn) showLogin();
+      throw new Error(payload.error || "Something went wrong. Please try again.");
+    }
+    return payload;
+  } finally {
+    if (changing) state.pending--;
   }
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+const send = (method, path, body) => api(path, { method, ...(body ? { body: JSON.stringify(body) } : {}) });
+
+// Fetch everything again. An answer that crossed one of our own changes is thrown away: it may be older than the change.
+async function refresh() {
+  const before = state.changes;
+  const { spaces, items } = await api("/api/sync");
+  if (state.pending || before !== state.changes || !state.signedIn) return;
+  if (JSON.stringify([spaces, items]) === JSON.stringify([state.spaces, state.items])) return;
+  state.spaces = spaces;
+  state.items = items;
+  render();
 }
 
-function applyTheme(theme) {
-  const selected = theme === "dark" ? "dark" : "light";
-  document.documentElement.dataset.theme = selected;
-  localStorage.setItem("spaces-theme", selected);
-  const dark = selected === "dark";
-  el("themeToggle").innerHTML = Icon(dark ? "sun" : "moon", 17);
-  el("themeToggle").setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
-  el("themeToggle").title = dark ? "Switch to light mode" : "Switch to dark mode";
+// ── Small helpers ───────────────────────────────────────────────────────────
+function toast(message) {
+  el("toast").textContent = message;
+  el("toast").classList.add("visible");
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => el("toast").classList.remove("visible"), 2600);
+}
+const attempt = async (work) => { try { await work(); } catch (error) { toast(error.message); } };
+const planetOf = (space) => (PLANETS.includes(space.color) ? space.color : space.color === "lilac" ? "sky" : "violet");
+const isPast = (space) => Boolean(space.expiresAt && Date.now() >= Date.parse(space.expiresAt));
+const isShared = (space) => space.visibility === "public" || (space.members || []).length > 1;
+const currentSpace = () => state.spaces.find((space) => space.id === state.spaceId && !isPast(space)) || state.spaces.find((space) => !isPast(space));
+const bySchedule = (a, b) => (a.dueDate || "9999").localeCompare(b.dueDate || "9999") || a.priority - b.priority || a.createdAt.localeCompare(b.createdAt);
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+function itemRow(item, { spaceName } = {}) {
+  const today = dayFromToday();
+  const meta = [];
+  if (spaceName) meta.push(`<span dir="auto">${escapeHtml(spaceName)}</span>`);
+  if (item.dueDate) meta.push(`<span class="${!item.done && item.dueDate < today ? "late" : item.dueDate === today ? "today" : ""}">${Icon("calendar", 13)}${escapeHtml(formatDay(item.dueDate))}</span>`);
+  if (REPEAT[item.recurrence]) meta.push(`<span>${Icon("rotate-cw", 12)}${REPEAT[item.recurrence]}</span>`);
+  if (PRIORITY[item.priority]) meta.push(`<span class="priority-${Number(item.priority)}">${Icon("flag", 12)}${PRIORITY[item.priority]}</span>`);
+  if (item.createdByName && item.createdBy !== state.user?.id) meta.push(`<span class="by">from <bdi>${escapeHtml(item.createdByName)}</bdi></span>`);
+  return `<article class="item ${item.done ? "done" : ""}" data-item="${escapeHtml(item.id)}">
+    <button class="check" type="button" data-toggle aria-pressed="${Boolean(item.done)}" aria-label="${item.done ? "Not done" : "Done"}: ${escapeHtml(item.text)}"><i>${Icon("check", 15)}</i></button>
+    <button class="item-body" type="button" data-edit><span class="item-text" dir="auto">${escapeHtml(item.text)}</span>${meta.length ? `<span class="meta">${meta.join("")}</span>` : ""}</button>
+  </article>`;
 }
 
-function safeCategory(category) {
-  return ["Produce", "Dairy & alternatives", "Pantry", "Snacks", "Household", "Other"].includes(category) ? category : category || "Other";
+function renderSpaces(active) {
+  el("spaceNav").innerHTML = state.spaces.filter((space) => !isPast(space)).map((space) => {
+    const open = state.items.filter((item) => item.spaceId === space.id && !item.done).length;
+    return `<button class="space ${space.id === active.id ? "active" : ""}" type="button" data-space="${escapeHtml(space.id)}" ${space.id === active.id ? 'aria-current="true"' : ""}>
+      <span class="planet ${planetOf(space)}">${open ? `<b>${open}</b>` : ""}</span>
+      <span class="space-name"><span dir="auto">${escapeHtml(space.name)}</span><small>${Icon(isShared(space) ? "users" : "lock", 11)}${isShared(space) ? "Shared" : "Private"}</small></span></button>`;
+  }).join("") + `<button id="addSpaceButton" class="space" type="button"><span class="planet new">${Icon("plus", 20)}</span><span class="space-name"><span>New space</span></span></button>`;
 }
 
-function renderSpaces() {
-  const currentTabs = state.spaces.filter((space) => !spaceHasExpired(space));
-  const pastTabs = state.spaces.filter(spaceHasExpired);
-  el("spaceCount").textContent = currentTabs.length;
-  el("archivedTabsCount").textContent = pastTabs.length;
-  el("archivedTabsButton").classList.toggle("hidden", pastTabs.length === 0);
-  el("archivedTabsButton").setAttribute("aria-expanded", String(state.showArchivedTabs));
-  el("archivedTabsLabel").textContent = state.showArchivedTabs ? "Hide past day tabs" : "Past day tabs";
-  const visibleTabs = state.showArchivedTabs ? [...currentTabs, ...pastTabs] : currentTabs;
-  el("spaceNav").innerHTML = visibleTabs.map((space) => {
-    const expired = spaceHasExpired(space);
-    const count = state.items.filter((item) => item.spaceId === space.id && !item.done).length;
-    return `<div class="space-entry ${expired ? "past-day-entry" : ""}"><button class="space-button ${space.id === state.activeSpaceId ? "active" : ""}" data-space-id="${escapeHtml(space.id)}" data-color="${escapeHtml(space.color || "mint")}" type="button"><span class="space-icon">${escapeHtml(space.icon || "✦")}</span><span>${escapeHtml(space.name)}</span>${expired ? "<span class=\"past-day-label\">PAST</span>" : ""}<span class="space-item-count">${count || ""}</span></button>${expired ? `<button class="restore-space-button" data-restore-space-id="${escapeHtml(space.id)}" type="button">Restore</button>` : ""}</div>`;
+function subtitle(space) {
+  if (!state.accounts) return "";
+  if (!isShared(space)) return "Private: only you see this";
+  const others = (space.members || []).filter((name) => name !== state.user?.displayName);
+  return others.length ? `Shared: you and ${others.join(", ")}` : "Shared: nobody else has joined yet";
+}
+
+function renderCalendar(items) {
+  const first = new Date(state.month.getFullYear(), state.month.getMonth(), 1);
+  const cells = Math.ceil((first.getDay() + new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate()) / 7) * 7;
+  el("calendarMonthLabel").textContent = new Intl.DateTimeFormat("en-GB", { month: "long", year: "numeric" }).format(first);
+  el("calendarGrid").innerHTML = Array.from({ length: cells }, (_, index) => {
+    const date = new Date(first.getFullYear(), first.getMonth(), 1 - first.getDay() + index);
+    const key = dateKey(date);
+    const count = items.filter((item) => item.dueDate === key && !item.done).length;
+    const classes = ["day", date.getMonth() === first.getMonth() ? "" : "outside", key === dayFromToday() ? "today" : "", key === state.day ? "selected" : ""].join(" ");
+    return `<button type="button" class="${classes}" data-day="${key}" aria-label="${formatDay(key, true)}, ${count} open" aria-pressed="${key === state.day}">${date.getDate()}<span class="dots">${"<i></i>".repeat(Math.min(count, 3))}</span></button>`;
   }).join("");
 }
 
-function renderItems() {
-  const items = currentItems().slice().sort((a, b) => (a.dueDate || "9999-12-31").localeCompare(b.dueDate || "9999-12-31") || a.createdAt.localeCompare(b.createdAt));
-  const visible = items.filter((item) => state.filter === "all" || (state.filter === "done" ? item.done : !item.done));
-  itemList.innerHTML = visible.map((item) => `
-    <article class="list-item ${item.done ? "done" : ""}" data-item-id="${escapeHtml(item.id)}">
-      <button class="check-button" type="button" data-action="toggle" aria-label="${item.done ? "Mark as not done" : "Mark done"}" aria-pressed="${Boolean(item.done)}">${Icon("check", 14)}</button>
-      <div class="item-main"><span class="item-text">${escapeHtml(item.text)}</span></div>
-      <div class="item-meta"><span class="priority-mark" data-priority="${item.priority || 4}" title="Priority ${item.priority || 4}"></span>${item.dueDate ? `<span class="item-due ${item.dueDate < localDateISO() && !item.done ? "overdue" : item.dueDate === localDateISO() ? "today" : ""}">${Icon("clock", 11)} ${escapeHtml(formatDueDate(item.dueDate))}</span>` : ""}${item.recurrence && item.recurrence !== "none" ? `<span class="repeat-mark" title="Repeats ${escapeHtml(item.recurrence)}">${Icon("rotate-cw", 11)}</span>` : ""}${item.category ? `<span class="item-category" data-category="${escapeHtml(safeCategory(item.category))}">${escapeHtml(safeCategory(item.category))}</span>` : ""}<span class="item-time">${escapeHtml(formatRelative(item.createdAt))}</span><button class="edit-item" type="button" data-action="edit" aria-label="Edit ${escapeHtml(item.text)}">${Icon("pencil", 14)}</button><button class="remove-item" type="button" data-action="remove" aria-label="Remove ${escapeHtml(item.text)}">${Icon("x", 15)}</button></div>
-    </article>`).join("");
-  el("emptyState").classList.toggle("hidden", visible.length > 0 || state.activeView === "calendar");
-  itemList.classList.toggle("hidden", visible.length === 0 || state.activeView === "calendar");
-
-  const open = items.filter((item) => !item.done).length;
-  const done = items.length - open;
-  const percent = items.length ? Math.round(done / items.length * 100) : 0;
-  el("todoCount").textContent = state.items.filter((item) => item.spaceId === state.activeSpaceId && item.type === "todo" && !item.done).length;
-  el("shoppingCount").textContent = state.items.filter((item) => item.spaceId === state.activeSpaceId && item.type === "shopping" && !item.done).length;
-  el("allCount").textContent = items.length;
-  el("progressPercent").textContent = `${percent}%`;
-  el("progressRing").style.background = `conic-gradient(#9eb7a0 ${percent * 3.6}deg,#e9ede7 ${percent * 3.6}deg 360deg)`;
-  el("remainingLabel").textContent = `${open} ${open === 1 ? "item" : "items"} left`;
-  el("clearDoneButton").classList.toggle("hidden", done === 0);
-  el("clearDoneButton").dataset.count = done;
-}
-
-function renderCalendar() {
-  const month = state.calendarMonth;
-  const year = month.getFullYear();
-  const monthIndex = month.getMonth();
-  el("calendarMonthLabel").textContent = new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric" }).format(month);
-  const firstDay = new Date(year, monthIndex, 1);
-  const offset = (firstDay.getDay() + 6) % 7;
-  const gridStart = new Date(year, monthIndex, 1 - offset);
-  const today = localDateISO();
-  const events = currentItems().filter((item) => item.dueDate && (state.filter === "all" || (state.filter === "done" ? item.done : !item.done)));
-  const days = [];
-  for (let index = 0; index < 42; index++) {
-    const date = new Date(gridStart);
-    date.setDate(gridStart.getDate() + index);
-    const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-    const dayEvents = events.filter((item) => item.dueDate === dateKey).slice(0, 2);
-    const total = events.filter((item) => item.dueDate === dateKey).length;
-    const classes = ["calendar-day", date.getMonth() !== monthIndex ? "outside-month" : "", dateKey === today ? "today" : ""].filter(Boolean).join(" ");
-    days.push(`<div class="${classes}" data-date="${dateKey}" title="Add a task due ${dateKey}"><span class="calendar-date">${date.getDate()}</span>${dayEvents.map((item) => `<div class="calendar-event ${item.type === "shopping" ? "shopping" : ""} ${item.dueDate < today && !item.done ? "overdue" : ""}" data-calendar-item-id="${escapeHtml(item.id)}" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</div>`).join("")}${total > 2 ? `<div class="calendar-more">+${total - 2} more</div>` : ""}</div>`);
-  }
-  el("calendarGrid").innerHTML = days.join("");
-}
-
 function render() {
-  const space = activeSpace();
+  const space = currentSpace();
   if (!space) return;
-  state.activeSpaceId = space.id;
-  el("currentSpaceCrumb").textContent = space.name;
-  el("summarySpaceName").textContent = space.name;
-  el("summarySpaceCounts").textContent = `${state.items.filter((item) => item.spaceId === space.id && item.type === "todo" && !item.done).length} to-dos · ${state.items.filter((item) => item.spaceId === space.id && item.type === "shopping" && !item.done).length} groceries`;
-  el("listTitle").textContent = state.activeType === "shopping" ? "Good things to pick up" : "A few things to do";
-  el("listKicker").textContent = state.activeType === "shopping" ? "YOUR GROCERY LIST, ALL IN ONE PLACE" : "YOUR DAY, GENTLY ORGANIZED";
-  el("newItemText").placeholder = state.activeType === "shopping" ? "Add a grocery item…" : "Add a task…";
-  el("categorySelect").classList.toggle("hidden", state.activeType !== "shopping");
-  const calendarActive = state.activeView === "calendar";
-  el("calendarView").classList.toggle("hidden", !calendarActive);
-  el("listControls").classList.toggle("hidden", calendarActive);
-  el("itemList").classList.toggle("hidden", calendarActive);
-  if (calendarActive) el("emptyState").classList.add("hidden");
-  document.querySelectorAll(".view-button").forEach((button) => button.classList.toggle("active", button.dataset.view === state.activeView));
-  el("inviteButton")?.classList.toggle("hidden", !(state.mode === "shared" && state.userAuth));
-  document.querySelectorAll(".list-tab").forEach((button) => {
-    const active = button.dataset.type === state.activeType;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-selected", String(active));
+  state.spaceId = space.id;
+  localStorage.setItem("spaced-out-space", space.id);
+  renderSpaces(space);
+  el("spaceTitle").textContent = space.name;
+  el("spaceSubtitle").textContent = subtitle(space);
+
+  const inSpace = state.items.filter((item) => item.spaceId === space.id);
+  const openCount = (type) => inSpace.filter((item) => item.type === type && !item.done).length || "";
+  el("todoCount").textContent = openCount("todo");
+  el("shoppingCount").textContent = openCount("shopping");
+  document.querySelectorAll("[data-type]").forEach((button) => {
+    button.classList.toggle("active", button.dataset.type === state.type);
+    button.setAttribute("aria-pressed", String(button.dataset.type === state.type));
   });
-  document.querySelectorAll(".filter-tab").forEach((button) => button.classList.toggle("active", button.dataset.filter === state.filter));
-  renderSpaces();
-  renderItems();
-  if (calendarActive) renderCalendar();
-  saveDemo();
+  const shopping = state.type === "shopping";
+  el("addItemForm").classList.toggle("shopping", shopping);
+  el("newItemText").placeholder = shopping ? "Add groceries" : "Add a to-do";
+  el("calendarButton").classList.toggle("active", state.calendar);
+  el("calendarButton").setAttribute("aria-pressed", String(state.calendar));
+  el("calendarView").classList.toggle("hidden", !state.calendar);
+  el("dayTitle").classList.toggle("hidden", !state.calendar);
+
+  const items = inSpace.filter((item) => item.type === state.type).sort(bySchedule);
+  if (state.calendar) {
+    renderCalendar(items);
+    el("dayTitle").textContent = formatDay(state.day, true);
+  }
+  const shown = state.calendar ? items.filter((item) => item.dueDate === state.day) : items;
+  const open = shown.filter((item) => !item.done);
+  const done = shown.filter((item) => item.done).sort((a, b) => (b.completedAt || "").localeCompare(a.completedAt || ""));
+
+  if (shopping && !state.calendar) {
+    const aisle = (item) => (AISLES.includes(item.category) ? item.category : "Other");
+    el("itemList").innerHTML = AISLES.map((name) => {
+      const group = open.filter((item) => aisle(item) === name);
+      return group.length ? `<h2 class="group-title">${escapeHtml(name === "Dairy & alternatives" ? "Dairy" : name)}</h2>${group.map((item) => itemRow(item)).join("")}` : "";
+    }).join("");
+  } else el("itemList").innerHTML = open.map((item) => itemRow(item)).join("");
+
+  el("emptyState").classList.toggle("hidden", open.length > 0);
+  el("emptyTitle").textContent = state.calendar ? "Nothing on this day" : done.length ? "All clear" : "Lots of room here";
+  el("emptyText").textContent = state.calendar ? "Anything you add now gets this date." : shopping ? "Add the first thing to buy above." : "Add the first to-do above.";
+  el("doneSection").classList.toggle("hidden", !done.length);
+  el("doneSection").classList.toggle("open", state.showDone);
+  el("doneToggle").setAttribute("aria-expanded", String(state.showDone));
+  el("doneLabel").textContent = `Done (${done.length})`;
+  el("doneList").classList.toggle("hidden", !state.showDone);
+  el("doneList").innerHTML = state.showDone ? done.map((item) => itemRow(item)).join("") : "";
+  el("clearDoneButton").classList.toggle("hidden", state.calendar);
+  renderChips();
+  if (!el("searchPanel").classList.contains("hidden")) renderSearch();
 }
 
-async function loadSharedData() {
-  const spacesResponse = await api("/api/spaces");
-  state.spaces = spacesResponse.spaces || [];
-  if (!state.spaces.some((space) => space.id === state.activeSpaceId)) state.activeSpaceId = state.spaces[0]?.id;
-  const allItems = await Promise.all(state.spaces.map(async (space) => {
-    const response = await api(`/api/items?spaceId=${encodeURIComponent(space.id)}`);
-    return response.items || [];
-  }));
-  state.items = allItems.flat();
-  render();
+function renderChips() {
+  const fill = (chip, text, input, empty, label) => {
+    el(chip).classList.toggle("set", Boolean(label));
+    el(text).textContent = label || empty;
+  };
+  const due = el("newDueDate").value;
+  fill("dueChip", "dueText", "newDueDate", "Due date", due && formatDay(due));
+  fill("repeatChip", "repeatText", "newRecurrence", "Repeat", REPEAT[el("newRecurrence").value]);
+  fill("priorityChip", "priorityText", "newPriority", "Priority", PRIORITY[el("newPriority").value]);
+  const aisle = el("categorySelect");
+  fill("categoryChip", "categoryText", "categorySelect", "Aisle", aisle.value !== "Other" && aisle.selectedOptions[0].textContent);
 }
 
-function setScreen({ authenticated, mode }) {
-  el("loginScreen").classList.toggle("hidden", mode !== "shared" || authenticated);
-  el("appShell").classList.toggle("hidden", mode === "shared" && !authenticated);
-  el("signOutButton").classList.toggle("hidden", mode !== "shared");
-  el("storageMode").textContent = mode === "shared" ? "Shared server" : "Private demo";
-  if (state.currentUser?.displayName) el("storageMode").textContent = state.currentUser.displayName;
-  const loginUsernameField = el("loginUsernameField");
-  if (loginUsernameField) loginUsernameField.classList.toggle("hidden", !state.userAuth);
-  if (state.userAuth) {
-    const codeField = el("accessCode").closest("label") ? null : document.querySelector('.login-form label[for="accessCode"]');
-    if (codeField) codeField.style.display = "none";
-    el("accessCode").parentElement.classList.toggle("code-only", false);
-  }
-  if (mode === "misconfigured") {
-    el("loginScreen").classList.remove("hidden");
-    el("appShell").classList.add("hidden");
-    el("loginError").textContent = "Server setup is incomplete. Set both APP_ACCESS_CODE and SESSION_SECRET.";
-    el("accessCode").disabled = true;
-  }
+function renderSearch() {
+  const words = el("searchText").value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const names = new Map(state.spaces.map((space) => [space.id, space.name]));
+  const found = words.length ? state.items.filter((item) => words.every((word) => item.text.toLowerCase().includes(word))).sort((a, b) => Number(a.done) - Number(b.done) || bySchedule(a, b)).slice(0, 50) : [];
+  el("searchResults").innerHTML = found.map((item) => itemRow(item, { spaceName: names.get(item.spaceId) })).join("") || (words.length ? '<p class="hint">Nothing found.</p>' : "");
+}
+
+function showSearch(open) {
+  el("searchPanel").classList.toggle("hidden", !open);
+  el("spacePanel").classList.toggle("hidden", open);
+  el("searchText").value = "";
+  renderSearch();
+  if (open) el("searchText").focus();
+}
+
+// ── Sign in ─────────────────────────────────────────────────────────────────
+function showLogin() {
+  state.signedIn = false;
+  state.user = null;
+  state.spaces = [];
+  state.items = [];
+  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
+  el("appShell").classList.add("hidden");
+  el("loginScreen").classList.remove("hidden");
+  renderLogin();
+}
+
+function renderLogin() {
+  const signup = state.accounts && state.signup;
+  el("loginTabs").classList.toggle("hidden", !state.accounts);
+  el("accountFields").classList.toggle("hidden", !state.accounts);
+  el("codeField").classList.toggle("hidden", state.accounts && !signup);
+  document.querySelectorAll("[data-login]").forEach((button) => {
+    const active = (button.dataset.login === "signup") === signup;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  el("passwordLabel").textContent = signup ? "Choose a password (8 characters or more)" : "Password";
+  el("loginPassword").autocomplete = signup ? "new-password" : "current-password";
+  el("codeLabel").textContent = signup ? "The home’s access code" : "Access code";
+  el("loginLead").textContent = signup ? "You get a private space of your own, plus the shared ones." : "Your lists, in their own orbit.";
+  el("loginSubmit").textContent = signup ? "Create my account" : "Sign in";
+  el("loginError").textContent = "";
+}
+
+async function enter(user) {
+  state.user = user || null;
+  state.signedIn = true;
+  el("accountButton").textContent = [...(user?.displayName || "☺")][0].toUpperCase();
+  await refresh();
+  el("loginScreen").classList.add("hidden");
+  el("appShell").classList.remove("hidden");
 }
 
 async function boot() {
+  document.querySelectorAll("[data-icon]").forEach((node) => { node.innerHTML = Icon(node.dataset.icon, node.closest(".chip") ? 15 : 20); });
+  el("calendarWeekdays").innerHTML = ["S", "M", "T", "W", "T", "F", "S"].map((day) => `<span>${day}</span>`).join("");
+  el("planetPicker").innerHTML = PLANETS.map((name) => `<button type="button" class="planet ${name}" data-planet="${name}" aria-label="${name}" aria-pressed="false"></button>`).join("");
   try {
     const config = await api("/api/config");
-    state.mode = config.mode;
-    state.calendarFeedEnabled = Boolean(config.calendarFeedEnabled);
-    state.semanticSearch = Boolean(config.semanticSearch);
-    state.userAuth = Boolean(config.userAuth);
-    el("telegramStatus").textContent = config.telegramConfigured ? "Bot connected" : "Ready to connect";
-    el("telegramDot").classList.toggle("connected", config.telegramConfigured);
-    setScreen({ mode: state.mode, authenticated: state.mode !== "shared" });
-    if (state.mode === "demo") {
-      const saved = demoState();
-      state.spaces = saved.spaces;
-      state.items = saved.items;
-      render();
-    } else if (state.mode === "shared") {
-      const session = await api("/api/session");
-      state.currentUser = session.user || null;
-      setScreen({ mode: state.mode, authenticated: session.authenticated });
-      if (session.authenticated) await loadSharedData();
-      if (session.authenticated) await maybeAcceptInviteFromUrl();
-    } else {
-      setScreen({ mode: state.mode, authenticated: false });
+    state.accounts = Boolean(config.userAuth);
+    if (config.mode !== "shared") {
+      showLogin();
+      el("loginError").textContent = "The server needs APP_ACCESS_CODE and SESSION_SECRET before anyone can sign in.";
+      el("loginSubmit").disabled = true;
+      return;
     }
-    const today = new Date();
-    el("dateLabel").textContent = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(today).toUpperCase();
-    el("todayLabel").textContent = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(today);
+    const session = await api("/api/session");
+    if (session.authenticated) await enter(session.user);
+    else showLogin();
   } catch (error) {
-    state.mode = "demo";
-    const saved = demoState();
-    state.spaces = saved.spaces;
-    state.items = saved.items;
-    setScreen({ mode: "demo", authenticated: true });
-    render();
-    showToast("Running in private demo mode. Start the server for shared lists.");
+    showLogin();
+    el("loginError").textContent = error.message;
   }
 }
-
-async function maybeAcceptInviteFromUrl() {
-  const match = location.pathname.match(/^\/join\/([\w-]+)$/);
-  if (!match) return;
-  try {
-    const response = await api(`/api/invites/${encodeURIComponent(match[1])}/accept`, { method: "POST" });
-    await loadSharedData();
-    state.activeSpaceId = response.space?.id || state.activeSpaceId;
-    render();
-    history.replaceState(null, "", "/");
-    showToast(`You joined “${response.space?.name || "the space"}”.`);
-  } catch (error) { showToast(error.message); }
-}
-
-async function addItem(text, category, dueDate, recurrence, priority) {
-  const id = generateId();
-  const item = { id, seriesId: recurrence === "none" ? null : id, spaceId: state.activeSpaceId, type: state.activeType, text, category: state.activeType === "shopping" ? category : "To-do", dueDate: dueDate || null, recurrence, priority: Number(priority), done: false, createdAt: new Date().toISOString() };
-  if (state.mode === "shared") {
-    const response = await api("/api/items", { method: "POST", body: JSON.stringify(item) });
-    state.items.push(response.item);
-  } else state.items.push(item);
-  render();
-  showToast(state.activeType === "shopping" ? "Added to groceries." : "Added to your to-dos.");
-}
-
-async function toggleItem(id) {
-  const item = state.items.find((candidate) => candidate.id === id);
-  if (!item) return;
-  if (state.mode === "shared") {
-    const response = await api(`/api/items/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ done: !item.done }) });
-    Object.assign(item, response.item);
-    state.items = state.items.filter((candidate) => candidate.sourceCompletionId !== id);
-    if (response.nextItem) state.items.push(response.nextItem);
-  } else if (item.done) {
-    item.done = false;
-    delete item.completedAt;
-    state.items = state.items.filter((candidate) => candidate.sourceCompletionId !== id);
-  } else {
-    item.done = true;
-    item.completedAt = new Date().toISOString();
-    if (item.recurrence && item.recurrence !== "none") state.items.push({ ...item, id: generateId(), dueDate: nextOccurrence(item.dueDate, item.recurrence), done: false, completedAt: undefined, sourceCompletionId: item.id, createdAt: new Date().toISOString() });
-  }
-  render();
-}
-
-function openEditDialog(itemId) {
-  const item = state.items.find((candidate) => candidate.id === itemId);
-  if (!item) return;
-  el("editItemId").value = item.id;
-  el("editText").value = item.text;
-  el("editDueDate").value = item.dueDate || "";
-  el("editRecurrence").value = item.recurrence || "none";
-  el("editPriority").value = String(item.priority || 4);
-  el("itemDialog").showModal();
-}
-
-async function saveItemEdits() {
-  const id = el("editItemId").value;
-  const item = state.items.find((candidate) => candidate.id === id);
-  if (!item) return;
-  const updates = { text: el("editText").value.trim(), dueDate: el("editDueDate").value || null, recurrence: el("editRecurrence").value, priority: Number(el("editPriority").value) };
-  if (!updates.text) return;
-  if (state.mode === "shared") {
-    const response = await api(`/api/items/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(updates) });
-    Object.assign(item, response.item);
-  } else Object.assign(item, updates);
-  el("itemDialog").close();
-  render();
-  showToast("Task details saved.");
-}
-
-async function removeItem(id) {
-  if (state.mode === "shared") await api(`/api/items/${encodeURIComponent(id)}`, { method: "DELETE" });
-  state.items = state.items.filter((item) => item.id !== id);
-  render();
-  showToast("Removed from the list.");
-}
-
-async function clearDone() {
-  const completed = currentItems().filter((item) => item.done);
-  if (!completed.length) return;
-  if (state.mode === "shared") await Promise.all(completed.map((item) => api(`/api/items/${encodeURIComponent(item.id)}`, { method: "DELETE" })));
-  const ids = new Set(completed.map((item) => item.id));
-  state.items = state.items.filter((item) => !ids.has(item.id));
-  render();
-  showToast("Completed items cleared.");
-}
-
-async function addSpace(name, icon, lifetime) {
-  let expiresAt = null;
-  if (lifetime === "today") {
-    const endOfDay = new Date();
-    endOfDay.setHours(23, 59, 59, 999);
-    expiresAt = endOfDay.toISOString();
-  }
-  if (state.mode === "shared") {
-    const response = await api("/api/spaces", { method: "POST", body: JSON.stringify({ name, icon, expiresAt, visibility: el("spaceVisibility")?.value || "private" }) });
-    state.spaces.push(response.space);
-    state.activeSpaceId = response.space.id;
-  } else {
-    const space = { id: generateId(), name, icon, color: "lilac", temporary: Boolean(expiresAt), expiresAt };
-    state.spaces.push(space);
-    state.activeSpaceId = space.id;
-  }
-  state.filter = "open";
-  render();
-  showToast(lifetime === "today" ? `“${name}” is ready for today. You can restore it later.` : `Your “${name}” tab is ready.`);
-}
-
-async function restoreSpace(id) {
-  const space = state.spaces.find((candidate) => candidate.id === id);
-  if (!space) return;
-  if (state.mode === "shared") await api(`/api/spaces/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ restore: true }) });
-  delete space.expiresAt;
-  space.temporary = false;
-  state.activeSpaceId = space.id;
-  state.showArchivedTabs = false;
-  render();
-  showToast(`“${space.name}” is back in your spaces.`);
-}
-
-async function openCalendarDialog() {
-  el("feedLinkSection").classList.add("hidden");
-  el("calendarFeedInfo").classList.remove("hidden");
-  el("calendarFeedInfo").textContent = state.mode === "shared"
-    ? "To subscribe, set CALENDAR_FEED_TOKEN to a private 32-character random value on the server. You can download a snapshot now."
-    : "In demo mode, you can download a snapshot. Enable shared mode and set a private calendar token to subscribe from your calendar app.";
-  if (state.mode === "shared" && state.calendarFeedEnabled) {
-    try {
-      const response = await api("/api/calendar-feed");
-      el("calendarFeedUrl").value = response.url;
-      el("calendarFeedInfo").classList.add("hidden");
-      el("feedLinkSection").classList.remove("hidden");
-    } catch (error) { showToast(error.message); }
-  }
-  el("calendarDialog").showModal();
-}
-
-function clientCalendarFile() {
-  const escape = (value) => String(value || "").replace(/\\/g, "\\\\").replace(/\r?\n/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;");
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
-  const spaceNames = new Map(state.spaces.map((space) => [space.id, space.name]));
-  const events = state.items.filter((item) => !item.done && item.dueDate).map((item) => {
-    const start = item.dueDate.replace(/-/g, "");
-    const endDate = new Date(`${item.dueDate}T12:00:00`);
-    endDate.setDate(endDate.getDate() + 1);
-    const end = `${endDate.getFullYear()}${String(endDate.getMonth() + 1).padStart(2, "0")}${String(endDate.getDate()).padStart(2, "0")}`;
-    const rows = ["BEGIN:VEVENT", `UID:${escape(item.id)}@spaces-list`, `DTSTAMP:${stamp}`, `DTSTART;VALUE=DATE:${start}`, `DTEND;VALUE=DATE:${end}`, `SUMMARY:${escape(item.text)}`, `DESCRIPTION:${escape(spaceNames.get(item.spaceId) || "Space")} · ${item.type === "shopping" ? "Groceries" : "To-do"}`];
-    if (item.recurrence === "daily") rows.push("RRULE:FREQ=DAILY");
-    if (item.recurrence === "weekdays") rows.push("RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR");
-    if (item.recurrence === "weekly") rows.push("RRULE:FREQ=WEEKLY");
-    if (item.recurrence === "monthly") rows.push("RRULE:FREQ=MONTHLY");
-    rows.push("END:VEVENT");
-    return rows.join("\r\n");
-  });
-  return ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Spaces//Shared Lists//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:Spaces tasks", ...events, "END:VCALENDAR", ""].join("\r\n");
-}
-
-async function downloadCalendarFile() {
-  let blob;
-  if (state.mode === "shared") {
-    const response = await fetch("/api/calendar.ics?download=1", { credentials: "same-origin" });
-    if (!response.ok) throw new Error("Could not create the calendar file.");
-    blob = await response.blob();
-  } else blob = new Blob([clientCalendarFile()], { type: "text/calendar;charset=utf-8" });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = "spaces-tasks.ics";
-  document.body.append(link);
-  link.click();
-  link.remove();
-  URL.revokeObjectURL(link.href);
-}
-
-document.addEventListener("click", async (event) => {
-  const restoreButton = event.target.closest("[data-restore-space-id]");
-  if (restoreButton) {
-    try { await restoreSpace(restoreButton.dataset.restoreSpaceId); } catch (error) { showToast(error.message); }
-    return;
-  }
-  if (event.target.closest("#archivedTabsButton")) {
-    state.showArchivedTabs = !state.showArchivedTabs;
-    render();
-    return;
-  }
-  const calendarItem = event.target.closest("[data-calendar-item-id]");
-  if (calendarItem) { openEditDialog(calendarItem.dataset.calendarItemId); return; }
-  const calendarDate = event.target.closest("[data-date]");
-  if (calendarDate) {
-    state.activeView = "list";
-    el("newDueDate").value = calendarDate.dataset.date;
-    render();
-    el("newItemText").focus();
-    return;
-  }
-  const spaceButton = event.target.closest("[data-space-id]");
-  if (spaceButton) {
-    state.activeSpaceId = spaceButton.dataset.spaceId;
-    state.filter = "open";
-    render();
-    return;
-  }
-  const typeTab = event.target.closest("[data-type]");
-  if (typeTab) {
-    state.activeType = typeTab.dataset.type;
-    state.filter = "open";
-    render();
-    return;
-  }
-  const filterTab = event.target.closest("[data-filter]");
-  if (filterTab) {
-    state.filter = filterTab.dataset.filter;
-    renderItems();
-    document.querySelectorAll(".filter-tab").forEach((button) => button.classList.toggle("active", button.dataset.filter === state.filter));
-    return;
-  }
-  const viewButton = event.target.closest("[data-view]");
-  if (viewButton) {
-    state.activeView = viewButton.dataset.view;
-    render();
-    return;
-  }
-  const action = event.target.closest("[data-action]");
-  if (action) {
-    const item = action.closest("[data-item-id]");
-    try {
-      if (action.dataset.action === "toggle") await toggleItem(item.dataset.itemId);
-      if (action.dataset.action === "remove") await removeItem(item.dataset.itemId);
-      if (action.dataset.action === "edit") openEditDialog(item.dataset.itemId);
-    } catch (error) { showToast(error.message); }
-    return;
-  }
-  if (event.target.closest("#addSpaceButton")) {
-    el("spaceDialog").showModal();
-    el("spaceName").focus();
-    return;
-  }
-  const closeDialog = event.target.closest("[data-close-dialog]");
-  if (closeDialog) { closeDialog.closest("dialog").close(); return; }
-  if (event.target.closest("#clearDoneButton")) {
-    try { await clearDone(); } catch (error) { showToast(error.message); }
-  }
-  if (event.target.closest("#inviteButton")) {
-    try {
-      const response = await api(`/api/spaces/${encodeURIComponent(state.activeSpaceId)}/invite`, { method: "POST" });
-      try {
-        await navigator.clipboard.writeText(response.url);
-        showToast(`Invite link copied — valid for 7 days.`);
-      } catch {
-        showToast(response.url);
-      }
-    } catch (error) { showToast(error.message); }
-  }
-  if (event.target.closest(".sidebar-toggle")) el("appShell").querySelector(".sidebar").classList.toggle("mobile-open");
-  if (event.target.closest("#signOutButton")) {
-    try {
-      await api("/api/session", { method: "DELETE" });
-      setScreen({ mode: "shared", authenticated: false });
-    } catch (error) { showToast(error.message); }
-  }
-  if (event.target.closest("#themeToggle")) applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
-  if (event.target.closest("#calendarSyncButton")) await openCalendarDialog();
-  if (event.target.closest("#previousMonth")) { state.calendarMonth.setMonth(state.calendarMonth.getMonth() - 1); renderCalendar(); }
-  if (event.target.closest("#nextMonth")) { state.calendarMonth.setMonth(state.calendarMonth.getMonth() + 1); renderCalendar(); }
-  if (event.target.closest("#copyFeedUrl")) {
-    try { await navigator.clipboard.writeText(el("calendarFeedUrl").value); showToast("Calendar link copied."); }
-    catch { el("calendarFeedUrl").select(); showToast("Select and copy the calendar link."); }
-  }
-  if (event.target.closest("#downloadCalendar")) {
-    try { await downloadCalendarFile(); showToast("Calendar file downloaded."); }
-    catch (error) { showToast(error.message); }
-  }
-});
-
-el("addItemForm").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (state.busy) return;
-  const input = el("newItemText");
-  const text = input.value.trim();
-  if (!text) return;
-  state.busy = true;
-  try {
-    await addItem(text, el("categorySelect").value, el("newDueDate").value, el("newRecurrence").value, el("newPriority").value);
-    input.value = "";
-    el("newDueDate").value = "";
-    el("newRecurrence").value = "none";
-    el("newPriority").value = "4";
-    input.focus();
-  } catch (error) { showToast(error.message); }
-  finally { state.busy = false; }
-});
-
-el("spaceForm").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const name = el("spaceName").value.trim();
-  if (!name) return;
-  try {
-    await addSpace(name, el("spaceIcon").value, el("spaceLifetime").value);
-    el("spaceDialog").close();
-    el("spaceForm").reset();
-  } catch (error) { showToast(error.message); }
-});
 
 el("loginForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   el("loginError").textContent = "";
+  el("loginSubmit").disabled = true;
+  const username = el("loginName").value.trim();
+  const password = el("loginPassword").value;
+  const code = el("accessCode").value.trim();
   try {
-    const payload = state.userAuth && el("loginUsername").value.trim()
-      ? { username: el("loginUsername").value.trim(), password: el("loginPassword").value }
-      : { code: el("accessCode").value };
-    const response = await api("/api/session", { method: "POST", body: JSON.stringify(payload) });
-    state.currentUser = response.user || null;
-    setScreen({ mode: "shared", authenticated: true });
-    await loadSharedData();
-    await maybeAcceptInviteFromUrl();
+    const { user } = !state.accounts ? await send("POST", "/api/session", { code })
+      : state.signup ? await send("POST", "/api/users/register", { username, password, code })
+        : await send("POST", "/api/session", { username, password });
+    el("loginForm").reset();
+    await enter(user);
   } catch (error) { el("loginError").textContent = error.message; }
+  finally { el("loginSubmit").disabled = false; }
 });
 
-el("itemEditForm").addEventListener("submit", async (event) => {
+// ── Changes ─────────────────────────────────────────────────────────────────
+async function toggleItem(id) {
+  const item = state.items.find((candidate) => candidate.id === id);
+  if (!item) return;
+  const { item: saved, nextItem } = await send("PATCH", `/api/items/${encodeURIComponent(id)}`, { done: !item.done });
+  state.items = state.items.filter((candidate) => candidate.id !== id && !(candidate.sourceCompletionId === id && !candidate.done));
+  state.items.push(saved, ...(nextItem ? [nextItem] : []));
+  render();
+  if (nextItem) toast(`Done. Next one: ${formatDay(nextItem.dueDate)}`);
+}
+
+el("addItemForm").addEventListener("submit", (event) => {
   event.preventDefault();
-  try { await saveItemEdits(); } catch (error) { showToast(error.message); }
+  const text = el("newItemText").value.trim();
+  if (!text || state.adding) return;
+  state.adding = true;
+  const shopping = state.type === "shopping";
+  attempt(async () => {
+    const { item } = await send("POST", "/api/items", {
+      spaceId: state.spaceId, type: state.type, text,
+      category: shopping ? el("categorySelect").value : "To-do",
+      dueDate: el("newDueDate").value || null,
+      recurrence: shopping ? "none" : el("newRecurrence").value,
+      priority: shopping ? 4 : Number(el("newPriority").value),
+    });
+    state.items.push(item);
+    el("addItemForm").reset();
+    if (state.calendar) el("newDueDate").value = state.day;
+    render();
+    el("newItemText").focus();
+  }).finally(() => { state.adding = false; });
 });
 
-el("moreButton").addEventListener("click", () => showToast("Tip: use spaces to keep different parts of life tidy."));
-
-function renderSearchResults(results, semantic, query) {
-  const container = el("searchResults");
-  if (!results.length) {
-    container.innerHTML = `<div class="search-empty">No matches for <em>${escapeHtml(query)}</em>.</div>`;
-    container.classList.remove("hidden");
-    return;
-  }
-  const spacesById = new Map(state.spaces.map((space) => [space.id, space]));
-  container.innerHTML = results.map((item) => {
-    const space = spacesById.get(item.spaceId);
-    const spaceLabel = space ? `<span class="search-space-tag" data-color="${escapeHtml(space.color || "mint")}">${escapeHtml(space.icon || "✦")} ${escapeHtml(space.name)}</span>` : "";
-    const scoreLabel = item.similarity !== undefined ? `<span class="search-score">${Math.round(item.similarity * 100)}%</span>` : "";
-    return `<article class="search-result-item ${item.done ? "done" : ""}" data-item-id="${escapeHtml(item.id)}" data-space-id="${escapeHtml(item.spaceId)}">
-      <button class="check-button" type="button" data-search-action="toggle" aria-label="${item.done ? "Mark as not done" : "Mark done"}" aria-pressed="${Boolean(item.done)}">✓</button>
-      <span class="item-text">${escapeHtml(item.text)}</span>
-      <span class="search-meta">${spaceLabel}${item.category ? `<span class="item-category" data-category="${escapeHtml(item.category)}">${escapeHtml(item.category)}</span>` : ""}${scoreLabel}</span>
-    </article>`;
-  }).join("");
-  const badge = semantic ? `<div class="search-header">Semantic results for <em>${escapeHtml(query)}</em> <span class="semantic-badge">✦ AI search</span></div>` : `<div class="search-header">Results for <em>${escapeHtml(query)}</em></div>`;
-  container.innerHTML = badge + container.innerHTML;
-  container.classList.remove("hidden");
+function openItem(id) {
+  const item = state.items.find((candidate) => candidate.id === id);
+  if (!item) return;
+  state.editing = id;
+  el("editText").value = item.text;
+  el("editDueDate").value = item.dueDate || "";
+  el("editRecurrence").value = item.recurrence || "none";
+  el("editPriority").value = String(item.priority || 4);
+  const added = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long" }).format(new Date(item.createdAt));
+  el("editInfo").textContent = item.createdByName ? `Added by ${item.createdBy === state.user?.id ? "you" : item.createdByName}, ${added}` : `Added ${added}`;
+  el("itemDialog").showModal();
 }
 
-async function runSearch(query) {
-  if (!query) {
-    el("searchResults").classList.add("hidden");
-    el("searchResults").innerHTML = "";
-    el("searchClear").classList.add("hidden");
-    return;
-  }
-  el("searchClear").classList.remove("hidden");
-  if (state.mode === "demo") {
-    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const results = state.items.filter((item) => tokens.every((token) => item.text.toLowerCase().includes(token))).slice(0, 20);
-    renderSearchResults(results, false, query);
-    return;
-  }
-  try {
-    const spaceId = el("searchText").dataset.scope === "space" ? state.activeSpaceId : "";
-    const response = await api(`/api/search?q=${encodeURIComponent(query)}${spaceId ? `&spaceId=${encodeURIComponent(spaceId)}` : ""}`);
-    renderSearchResults(response.results || [], Boolean(response.semantic), query);
-  } catch (error) {
-    showToast(error.message);
-  }
+el("itemEditForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  attempt(async () => {
+    const { item } = await send("PATCH", `/api/items/${encodeURIComponent(state.editing)}`, {
+      text: el("editText").value.trim(), dueDate: el("editDueDate").value || null, recurrence: el("editRecurrence").value, priority: Number(el("editPriority").value),
+    });
+    state.items = state.items.map((candidate) => (candidate.id === item.id ? item : candidate));
+    el("itemDialog").close();
+    render();
+  });
+});
+
+async function removeItems(ids) {
+  await Promise.all(ids.map((id) => send("DELETE", `/api/items/${encodeURIComponent(id)}`)));
+  state.items = state.items.filter((item) => !ids.includes(item.id));
+  render();
 }
 
-el("searchText").addEventListener("input", (event) => {
-  clearTimeout(state.searchTimer);
-  const query = event.target.value.trim();
-  if (!query) { el("searchResults").classList.add("hidden"); el("searchClear").classList.add("hidden"); return; }
-  state.searchTimer = setTimeout(() => runSearch(query), 280);
+function openNewSpace() {
+  el("spaceForm").reset();
+  pickPlanet(PLANETS[state.spaces.length % PLANETS.length]);
+  el("spaceDialog").showModal();
+}
+function pickPlanet(name) {
+  state.planet = name;
+  document.querySelectorAll("[data-planet]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.planet === name)));
+}
+
+el("spaceForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  attempt(async () => {
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    const { space } = await send("POST", "/api/spaces", {
+      name: el("spaceName").value.trim(), color: state.planet,
+      visibility: el("spaceForm").elements.visibility.value,
+      expiresAt: el("spaceToday").checked ? midnight.toISOString() : null,
+    });
+    state.spaces.push(space);
+    state.spaceId = space.id;
+    el("spaceDialog").close();
+    render();
+  });
 });
 
-el("searchClear").addEventListener("click", () => {
-  el("searchText").value = "";
-  el("searchResults").classList.add("hidden");
-  el("searchResults").innerHTML = "";
-  el("searchClear").classList.add("hidden");
-  el("searchText").focus();
+function openSpaceMenu() {
+  const space = currentSpace();
+  el("renameText").value = space.name;
+  el("spaceMenuInfo").textContent = subtitle(space);
+  el("deleteSpace").classList.toggle("hidden", !space.canDelete);
+  el("spaceMenu").showModal();
+}
+
+el("renameForm").addEventListener("submit", (event) => {
+  event.preventDefault();
+  attempt(async () => {
+    const name = el("renameText").value.trim();
+    await send("PATCH", `/api/spaces/${encodeURIComponent(state.spaceId)}`, { name });
+    currentSpace().name = name;
+    el("spaceMenu").close();
+    render();
+  });
 });
+
+async function deleteSpace() {
+  const space = currentSpace();
+  const count = state.items.filter((item) => item.spaceId === space.id).length;
+  const who = isShared(space) ? " for everyone" : "";
+  if (!confirm(`Delete “${space.name}”${who}${count ? ` with its ${count} ${count === 1 ? "item" : "items"}` : ""}? This can’t be undone.`)) return;
+  await send("DELETE", `/api/spaces/${encodeURIComponent(space.id)}`);
+  state.spaces = state.spaces.filter((candidate) => candidate.id !== space.id);
+  state.items = state.items.filter((item) => item.spaceId !== space.id);
+  el("spaceMenu").close();
+  render();
+}
+
+function openAccount() {
+  el("accountName").textContent = state.user?.displayName || "Signed in";
+  const past = state.spaces.filter(isPast);
+  el("pastSpaces").innerHTML = past.length ? `<h3 class="group-title">Spaces from past days</h3>${past.map((space) => `<div class="past"><span class="planet ${planetOf(space)}"></span><span dir="auto">${escapeHtml(space.name)}</span><button class="text-button" type="button" data-restore="${escapeHtml(space.id)}">Bring back</button></div>`).join("")}` : "";
+  el("accountDialog").showModal();
+}
+
+async function restoreSpace(id) {
+  await send("PATCH", `/api/spaces/${encodeURIComponent(id)}`, { restore: true });
+  const space = state.spaces.find((candidate) => candidate.id === id);
+  delete space.expiresAt;
+  delete space.temporary;
+  state.spaceId = id;
+  el("accountDialog").close();
+  render();
+}
+
+function setCalendar(on) {
+  state.calendar = on;
+  if (on) {
+    state.day = dayFromToday();
+    state.month = new Date();
+  }
+  el("newDueDate").value = on ? state.day : "";
+  render();
+}
+function moveMonth(step) { state.month = new Date(state.month.getFullYear(), state.month.getMonth() + step, 1); render(); }
+
+// ── Taps ────────────────────────────────────────────────────────────────────
+const buttons = {
+  searchButton: () => showSearch(el("searchPanel").classList.contains("hidden")),
+  searchClose: () => showSearch(false),
+  accountButton: openAccount,
+  addSpaceButton: openNewSpace,
+  spaceMenuButton: openSpaceMenu,
+  deleteSpace: () => attempt(deleteSpace),
+  deleteItem: () => attempt(async () => { await removeItems([state.editing]); el("itemDialog").close(); }),
+  calendarButton: () => setCalendar(!state.calendar),
+  previousMonth: () => moveMonth(-1),
+  nextMonth: () => moveMonth(1),
+  doneToggle: () => { state.showDone = !state.showDone; render(); },
+  clearDoneButton: () => attempt(async () => {
+    const ids = state.items.filter((item) => item.spaceId === state.spaceId && item.type === state.type && item.done).map((item) => item.id);
+    if (confirm(`Remove ${ids.length} done ${ids.length === 1 ? "item" : "items"}?`)) await removeItems(ids);
+  }),
+  downloadCalendar: () => { location.href = "/api/calendar.ics?download=1"; },
+  signOutButton: () => attempt(async () => { await send("DELETE", "/api/session"); showLogin(); }),
+};
 
 document.addEventListener("click", (event) => {
-  const action = event.target.closest("[data-search-action]");
-  if (action && action.dataset.searchAction === "toggle") {
-    const article = action.closest("[data-item-id]");
-    if (!article) return;
-    const itemId = article.dataset.itemId;
-    toggleItem(itemId).then(() => {
-      const liveItem = state.items.find((item) => item.id === itemId);
-      if (liveItem) {
-        article.classList.toggle("done", liveItem.done);
-        action.setAttribute("aria-pressed", String(liveItem.done));
-      }
-    }).catch((error) => showToast(error.message));
+  const button = event.target.closest("button");
+  if (!button) {
+    if (event.target.matches("dialog.sheet")) event.target.close();   // a tap beside the sheet
+    return;
   }
+  const { dataset } = button;
+  const itemId = button.closest("[data-item]")?.dataset.item;
+  if (buttons[button.id]) buttons[button.id]();
+  else if ("close" in dataset) button.closest("dialog").close();
+  else if ("toggle" in dataset) attempt(() => toggleItem(itemId));
+  else if ("edit" in dataset) openItem(itemId);
+  else if (dataset.space) { state.spaceId = dataset.space; showSearch(false); render(); el("spaceNav").querySelector(".active")?.scrollIntoView({ block: "nearest", inline: "center" }); }
+  else if (dataset.type) { state.type = dataset.type; render(); }
+  else if (dataset.day) {
+    state.day = dataset.day;
+    state.month = new Date(`${dataset.day}T12:00:00`);
+    el("newDueDate").value = dataset.day;
+    render();
+  } else if (dataset.login) { state.signup = dataset.login === "signup"; renderLogin(); }
+  else if (dataset.planet) pickPlanet(dataset.planet);
+  else if (dataset.restore) attempt(() => restoreSpace(dataset.restore));
 });
-applyTheme(localStorage.getItem("spaces-theme") || "light");
-boot();
-setInterval(() => {
-  if (state.spaces.some((space) => space.expiresAt)) render();
-}, 60_000);
 
+document.querySelectorAll(".chip input, .chip select").forEach((input) => input.addEventListener("change", renderChips));
+// The whole chip opens the date picker (a computer's browser opens it only from the little icon otherwise)
+el("newDueDate").addEventListener("click", (event) => { try { event.target.showPicker(); } catch {} });
+el("searchText").addEventListener("input", renderSearch);
+
+// ── Keeping up with the others ──────────────────────────────────────────────
+const refreshQuietly = () => { if (state.signedIn && !document.hidden) refresh().catch(() => {}); };
+setInterval(refreshQuietly, REFRESH_MS);
+document.addEventListener("visibilitychange", refreshQuietly);
+window.addEventListener("focus", refreshQuietly);
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+boot();

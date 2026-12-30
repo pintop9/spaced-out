@@ -40,6 +40,8 @@ const seededItems = [
 
 const sharedMode = Boolean(process.env.APP_ACCESS_CODE && process.env.SESSION_SECRET);
 const misconfigured = Boolean(process.env.APP_ACCESS_CODE) !== Boolean(process.env.SESSION_SECRET);
+// USER_ACCOUNTS=off: only the shared access code signs in (no sign-up, no usernames, no invites).
+const accountsEnabled = Boolean(process.env.DATABASE_URL) && !/^(off|0|false|no)$/i.test(process.env.USER_ACCOUNTS || "");
 const startedAt = Date.now();
 const scryptAsync = promisify(scrypt);
 let writeQueue = Promise.resolve();
@@ -131,6 +133,13 @@ function updateStore(mutator) {
   return operation;
 }
 
+// Writes that go straight to the database wait their turn too: updateStore deletes what its snapshot didn't have.
+function inWriteQueue(work) {
+  const operation = writeQueue.then(work);
+  writeQueue = operation.catch(() => {});
+  return operation;
+}
+
 function sessionSignature(payload) {
   return createHmac("sha256", process.env.SESSION_SECRET || "").update(payload).digest("base64url");
 }
@@ -148,6 +157,8 @@ function hasValidSession(req) {
   if (actualBuffer.length !== expectedBuffer.length || !timingSafeEqual(actualBuffer, expectedBuffer)) return false;
   try {
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    // With accounts on, a session belongs to a person: one from the access code alone would see everybody's lists.
+    if (Boolean(data.userId) !== accountsEnabled) return false;
     return data.expiresAt > Date.now() ? data : false;
   } catch {
     return false;
@@ -157,6 +168,31 @@ function hasValidSession(req) {
 function getSessionUser(req) {
   const data = hasValidSession(req);
   return data ? (data.userId || null) : null;
+}
+
+// Wrong codes and passwords, per visitor: after 10 in 15 minutes the visitor waits.
+const failedSignIns = new Map();
+const signInWindowMs = 15 * 60 * 1000;
+const maxFailedSignIns = 10;
+
+function visitor(req) {
+  const local = /^(::1|::ffff:127\.|127\.)/.test(req.socket.remoteAddress || "");
+  // Cloudflare's header counts only when the request came through the tunnel on this machine
+  return String((local && req.headers["cf-connecting-ip"]) || req.socket.remoteAddress || "");
+}
+
+function signInBlocked(req, res) {
+  const entry = failedSignIns.get(visitor(req));
+  if (!entry || entry.until <= Date.now() || entry.count < maxFailedSignIns) return false;
+  json(res, 429, { error: "Too many tries. Wait 15 minutes and try again." }, { "retry-after": "900" });
+  return true;
+}
+
+function noteFailedSignIn(req) {
+  const now = Date.now();
+  for (const [key, entry] of failedSignIns) if (entry.until <= now) failedSignIns.delete(key);
+  const entry = failedSignIns.get(visitor(req)) || { count: 0, until: 0 };
+  failedSignIns.set(visitor(req), { count: entry.count + 1, until: now + signInWindowMs });
 }
 
 function setSessionCookie(res, userId = null, shouldClear = false) {
@@ -238,6 +274,12 @@ function nextDueDate(dateValue, recurrence) {
   return date.toISOString().slice(0, 10);
 }
 
+function isAccessCode(candidate) {
+  const expected = Buffer.from(process.env.APP_ACCESS_CODE || "");
+  const actual = Buffer.from(String(candidate || ""));
+  return expected.length > 0 && actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
 function sameSecret(candidate, expected) {
   if (!candidate || !expected || String(expected).length < 32) return false;
   const left = Buffer.from(String(candidate));
@@ -289,8 +331,8 @@ function calendarContents(store) {
     return lines;
   });
   return [
-    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Spaces//Shared Lists//EN", "CALSCALE:GREGORIAN",
-    "METHOD:PUBLISH", "X-WR-CALNAME:Spaces tasks", ...events.flat(), "END:VCALENDAR", "",
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Spaced Out//Shared Lists//EN", "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH", "X-WR-CALNAME:Spaced Out", ...events.flat(), "END:VCALENDAR", "",
   ].map(foldIcsLine).join("\r\n");
 }
 
@@ -339,7 +381,7 @@ function runTelegramCommand(store, chatId, text) {
   const command = /^\/start(?:@\w+)?$/i.test(incomingCommand) ? "help" : incomingCommand.replace(/^\/[a-z_]+(?:@\w+)?\s*/i, "");
   const lower = command.toLowerCase();
   const help = "Commands: todo · shop · add <task> · shop add <item> · done <number> · shop done <number> · help";
-  if (["help", "/start", "hi", "hello"].includes(lower)) return `Spaces · ${space.name}\n${help}`;
+  if (["help", "/start", "hi", "hello"].includes(lower)) return `Spaced Out · ${space.name}\n${help}`;
   if (["todo", "todos", "list", "list todo"].includes(lower)) return listReply(store, spaceId, "todo");
   if (["shop", "grocery", "groceries", "list shop"].includes(lower)) return listReply(store, spaceId, "shopping");
   const type = /^(shop|shopping|grocery|groceries)\b/i.test(command) || /^buy\s/i.test(command) ? "shopping" : "todo";
@@ -549,8 +591,8 @@ async function apiRoute(req, res, url) {
       whatsappConfigured: Boolean(process.env.WHATSAPP_VERIFY_TOKEN && process.env.WHATSAPP_APP_SECRET && process.env.WHATSAPP_ALLOWED_NUMBERS),
       telegramConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_WEBHOOK_SECRET && process.env.TELEGRAM_SPACE_BY_CHAT),
       semanticSearch: Boolean(db),
-      calendarFeedEnabled: Boolean(sharedMode && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
-      userAuth: Boolean(db),
+      calendarFeedEnabled: Boolean(sharedMode && !accountsEnabled && process.env.CALENDAR_FEED_TOKEN && process.env.CALENDAR_FEED_TOKEN.length >= 32),
+      userAuth: accountsEnabled,
       userId: userId || null,
     });
     return;
@@ -559,7 +601,13 @@ async function apiRoute(req, res, url) {
   // ── User auth (step 4) ────────────────────────────────────────────────────
   if (pathname === "/api/users/register" && req.method === "POST") {
     if (!db) return json(res, 501, { error: "User accounts require a database connection." });
+    if (!accountsEnabled) return json(res, 403, { error: "Sign-up is off." });
+    if (!ensureSharedMode(res) || signInBlocked(req, res)) return;
     const body = await readJsonBody(req);
+    if (!isAccessCode(body.code)) {   // signing up takes the shared access code: nobody else's account gets in
+      noteFailedSignIn(req);
+      return json(res, 403, { error: "The access code is needed to sign up." });
+    }
     const username = String(body.username || "").trim().slice(0, 40);
     const displayName = String(body.displayName || body.username || "").trim().slice(0, 60);
     const password = String(body.password || "");
@@ -567,7 +615,7 @@ async function apiRoute(req, res, url) {
     if (password.length < 8) return json(res, 400, { error: "Password must be at least 8 characters." });
     try {
       const passwordHash = await hashPassword(password);
-      const user = await db.createUser(username, displayName || username, passwordHash);
+      const user = await inWriteQueue(() => db.createUser(username, displayName || username, passwordHash));
       setSessionCookie(res, user.id);
       json(res, 201, { user: { id: user.id, username: user.username, displayName: user.displayName } });
     } catch (error) {
@@ -580,25 +628,28 @@ async function apiRoute(req, res, url) {
   if (pathname === "/api/session" && req.method === "GET") {
     const userId = getSessionUser(req);
     let user = null;
-    if (userId && db) user = await db.getUserById(userId).catch(() => null);
+    if (userId && db) user = await db.getUserById(userId);
+    const signedIn = accountsEnabled ? Boolean(user) : Boolean(hasValidSession(req));
+    if (sharedMode && signedIn) setSessionCookie(res, userId);   // opening the app keeps you signed in for another week
     json(res, 200, {
       mode: misconfigured ? "misconfigured" : sharedMode ? "shared" : "demo",
-      authenticated: !sharedMode || Boolean(hasValidSession(req)),
+      authenticated: !sharedMode || signedIn,
       user: user ? { id: user.id, username: user.username, displayName: user.displayName } : null,
     });
     return;
   }
   if (pathname === "/api/session" && req.method === "POST") {
-    if (!ensureSharedMode(res)) return;
+    if (!ensureSharedMode(res) || signInBlocked(req, res)) return;
     const body = await readJsonBody(req);
 
     // Per-user login (when db is available)
-    if (db && body.username) {
+    if (accountsEnabled && body.username) {
       const username = String(body.username || "").trim();
       const password = String(body.password || "");
       if (!username || !password) return json(res, 400, { error: "username and password are required." });
       const user = await db.findUserByUsername(username);
       if (!user || !(await verifyPassword(password, user.passwordHash))) {
+        noteFailedSignIn(req);
         json(res, 401, { error: "Incorrect username or password." });
         return;
       }
@@ -607,11 +658,10 @@ async function apiRoute(req, res, url) {
       return;
     }
 
-    // Legacy shared-code login (fallback when no db or no username given)
-    const expected = Buffer.from(process.env.APP_ACCESS_CODE || "");
-    const actual = Buffer.from(String(body.code || ""));
-    const valid = actual.length === expected.length && timingSafeEqual(actual, expected);
-    if (!valid) { json(res, 401, { error: "That access code didn't match." }); return; }
+    if (accountsEnabled) return json(res, 403, { error: "Sign in with your name and password." });
+
+    // Shared-code sign-in (only without accounts)
+    if (!isAccessCode(body.code)) { noteFailedSignIn(req); json(res, 401, { error: "That access code didn't match." }); return; }
     setSessionCookie(res, null);
     json(res, 200, { authenticated: true, user: null });
     return;
@@ -645,26 +695,6 @@ async function apiRoute(req, res, url) {
     return;
   }
 
-  // ── Public space discovery ────────────────────────────────────────────────
-  if (pathname === "/api/spaces/public" && req.method === "GET") {
-    if (!db) return json(res, 501, { error: "Public spaces require a database connection." });
-    const userId = ensureAuthenticatedUser(req, res);
-    if (!userId) return;
-    const spaces = await db.getPublicSpaces(userId);
-    json(res, 200, { spaces });
-    return;
-  }
-
-  if (pathname.match(/^\/api\/spaces\/([\w-]+)\/join$/) && req.method === "POST") {
-    if (!db) return json(res, 501, { error: "Joining spaces requires a database connection." });
-    const userId = ensureAuthenticatedUser(req, res);
-    if (!userId) return;
-    const spaceId = pathname.match(/^\/api\/spaces\/([\w-]+)\/join$/)[1];
-    await db.joinPublicSpace(spaceId, userId);
-    json(res, 200, { joined: true });
-    return;
-  }
-
   // ── Space members ─────────────────────────────────────────────────────────
   if (pathname.match(/^\/api\/spaces\/([\w-]+)\/members$/) && req.method === "GET") {
     if (!db) return json(res, 501, { error: "Member lists require a database connection." });
@@ -687,15 +717,20 @@ async function apiRoute(req, res, url) {
   }
 
   if (pathname === "/api/calendar.ics" && req.method === "GET") {
-    const isFeedRequest = sharedMode && sameSecret(url.searchParams.get("token"), process.env.CALENDAR_FEED_TOKEN);
+    const isFeedRequest = sharedMode && !accountsEnabled && sameSecret(url.searchParams.get("token"), process.env.CALENDAR_FEED_TOKEN);
     if (!isFeedRequest && !ensureAuthenticated(req, res)) return;
     const store = await readStore();
+    const calendarUserId = isFeedRequest ? null : getSessionUser(req);
+    if (db && calendarUserId) {   // an account sees only its own spaces, here too
+      const own = new Set((await db.getUserSpaces(calendarUserId)).map((space) => space.id));
+      store.items = store.items.filter((item) => own.has(item.spaceId));
+    }
     const headers = {
       "content-type": "text/calendar; charset=utf-8",
       "cache-control": "private, no-cache",
       "x-content-type-options": "nosniff",
     };
-    if (!isFeedRequest || url.searchParams.get("download") === "1") headers["content-disposition"] = 'attachment; filename="spaces-tasks.ics"';
+    if (!isFeedRequest || url.searchParams.get("download") === "1") headers["content-disposition"] = 'attachment; filename="spaced-out.ics"';
     res.writeHead(200, headers);
     res.end(calendarContents(store));
     return;
@@ -710,6 +745,12 @@ async function apiRoute(req, res, url) {
       json(res, 403, { error: "You are not a member of this space." });
       return false;
     };
+    // Everything the app shows, in one request
+    if (pathname === "/api/sync" && req.method === "GET") {
+      const { spaces, items } = db && sessionUserId ? await db.getUserStore(sessionUserId) : await readStore();
+      json(res, 200, { spaces, items });
+      return;
+    }
     if (pathname === "/api/spaces" && req.method === "GET") {
       // Per-user spaces when db is active, otherwise full store
       const userId = getSessionUser(req);
@@ -731,11 +772,12 @@ async function apiRoute(req, res, url) {
       const userId = getSessionUser(req);
       const visibility = ["public", "private"].includes(body.visibility) ? body.visibility : "private";
       if (db && userId) {
-        const space = await db.createSpaceWithOwner(name, String(body.icon || "✦").slice(0, 4), body.color || "lilac", visibility, userId, expiresAt?.toISOString() || null);
+        const id = await inWriteQueue(() => db.createSpaceWithOwner(name, String(body.icon || "✦").slice(0, 4), String(body.color || "lilac").slice(0, 16), visibility, userId, expiresAt?.toISOString() || null));
+        const space = (await db.getUserSpaces(userId)).find((candidate) => candidate.id === id);
         json(res, 201, { space });
       } else {
         const space = await updateStore((store) => {
-          const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: "lilac", visibility, temporary: Boolean(expiresAt), ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) };
+          const created = { id: randomUUID(), name, icon: String(body.icon || "✦").slice(0, 4), color: String(body.color || "lilac").slice(0, 16), visibility, temporary: Boolean(expiresAt), ...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}) };
           store.spaces.push(created);
           return created;
         });
@@ -746,19 +788,34 @@ async function apiRoute(req, res, url) {
     const spaceMatch = pathname.match(/^\/api\/spaces\/([\w-]+)$/);
     if (spaceMatch && req.method === "PATCH") {
       const body = await readJsonBody(req);
-      if (body.restore !== true) return json(res, 400, { error: "Set restore to true to restore this tab." });
+      const newName = String(body.name || "").trim().slice(0, 40);
+      if (body.restore !== true && !newName) return json(res, 400, { error: "Send a new name, or restore: true." });
+      if (!(await ensureSpaceMember(spaceMatch[1]))) return;
       const space = await updateStore((store) => {
         const found = store.spaces.find((candidate) => candidate.id === spaceMatch[1]);
         if (!found) return null;
-        found.temporary = false;
-        delete found.expiresAt;
+        if (newName) found.name = newName;
+        if (body.restore === true) {
+          found.temporary = false;
+          delete found.expiresAt;
+        }
         return found;
       });
-      if (!space) return json(res, 404, { error: "Tab not found." });
+      if (!space) return json(res, 404, { error: "Space not found." });
       json(res, 200, { space });
       return;
     }
+    if (spaceMatch && req.method === "DELETE") {
+      if (!db || !sessionUserId) return json(res, 403, { error: "Deleting a space needs an account." });
+      const space = (await db.getUserSpaces(sessionUserId)).find((candidate) => candidate.id === spaceMatch[1]);
+      if (!space) return json(res, 404, { error: "Space not found." });
+      if (!space.canDelete) return json(res, 403, { error: "Only the person who made this space can delete it." });
+      await inWriteQueue(() => db.deleteSpace(space.id));
+      json(res, 200, { deleted: true });
+      return;
+    }
     if (pathname === "/api/calendar-feed" && req.method === "GET") {
+      if (sessionUserId) return json(res, 403, { error: "The calendar link holds every space, so only the access code gets it." });
       const token = process.env.CALENDAR_FEED_TOKEN;
       if (!token || token.length < 32) return json(res, 409, { error: "Set CALENDAR_FEED_TOKEN to a random value of at least 32 characters to enable a calendar subscription link." });
       const baseUrl = String(process.env.PUBLIC_APP_URL || `${req.headers["x-forwarded-proto"] || "http"}://${req.headers.host || "localhost"}`).replace(/\/$/, "");
@@ -778,13 +835,12 @@ async function apiRoute(req, res, url) {
       if (!query) return json(res, 400, { error: "A search query is required." });
       const spaceId = url.searchParams.get("spaceId");
       if (db) {
-        const results = await db.searchItems(query, spaceId);
-        let visible = results;
+        let searched = spaceId ? [spaceId] : null;
         if (sessionUserId) {
-          const userSpaces = await db.getUserSpaces(sessionUserId);
-          const allowed = new Set(userSpaces.map((space) => space.id));
-          visible = results.filter((item) => allowed.has(item.spaceId));
+          const own = (await db.getUserSpaces(sessionUserId)).map((space) => space.id);
+          searched = spaceId ? own.filter((id) => id === spaceId) : own;
         }
+        const visible = await db.searchItems(query, searched);
         json(res, 200, { results: visible, semantic: true });
         return;
       }
@@ -805,10 +861,11 @@ async function apiRoute(req, res, url) {
       const recurrence = ["daily", "weekdays", "weekly", "monthly"].includes(body.recurrence) ? body.recurrence : "none";
       const priority = [1, 2, 3, 4].includes(Number(body.priority)) ? Number(body.priority) : 4;
       if (!validDateOnly(dueDate)) return json(res, 400, { error: "dueDate must be a valid YYYY-MM-DD date." });
+      const author = db && sessionUserId ? await db.getUserById(sessionUserId) : null;
       const item = await updateStore((store) => {
         if (!store.spaces.some((space) => space.id === body.spaceId)) throw Object.assign(new Error("Space not found."), { status: 404 });
         const id = randomUUID();
-        const created = { id, spaceId: body.spaceId, type: body.type, text, category: String(body.category || "Other").slice(0, 32), done: false, dueDate, recurrence, priority, seriesId: recurrence === "none" ? null : id, createdAt: new Date().toISOString() };
+        const created = { id, spaceId: body.spaceId, type: body.type, text, category: String(body.category || "Other").slice(0, 32), done: false, dueDate, recurrence, priority, seriesId: recurrence === "none" ? null : id, createdAt: new Date().toISOString(), ...(author ? { createdBy: author.id, createdByName: author.displayName } : {}) };
         store.items.push(created);
         return created;
       });
@@ -872,6 +929,10 @@ async function apiRoute(req, res, url) {
       return;
     }
     if (itemMatch && req.method === "DELETE") {
+      if (db && sessionUserId) {
+        const target = (await readStore()).items.find((item) => item.id === itemMatch[1]);
+        if (target && !(await ensureSpaceMember(target.spaceId))) return;
+      }
       const deletedItem = await updateStore((store) => {
         const found = store.items.find((item) => item.id === itemMatch[1]);
         if (!found) return null;
@@ -907,7 +968,7 @@ async function staticFile(req, res, pathname) {
   try {
     const body = await readFile(filename);
     const contentTypes = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".webmanifest": "application/manifest+json; charset=utf-8", ".png": "image/png" };
-    res.writeHead(200, { "content-type": contentTypes[path.extname(filename)] || "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-cache" });
+    res.writeHead(200, { "content-type": contentTypes[path.extname(filename)] || "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-cache", "referrer-policy": "same-origin", "content-security-policy": "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" });
     res.end(req.method === "HEAD" ? undefined : body);
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -954,8 +1015,9 @@ if (db) {
     process.exit(1);
   }
 }
-server.listen(port, () => {
-  console.info(`Spaces is running at http://localhost:${port}`);
+// HOST=127.0.0.1: only this machine (and the Cloudflare tunnel on it) can reach the app
+server.listen(port, process.env.HOST || undefined, () => {
+  console.info(`Spaced Out is running at http://localhost:${port}`);
   if (misconfigured) console.warn("Shared mode needs both APP_ACCESS_CODE and SESSION_SECRET.");
   if (!sharedMode) console.info("Demo mode is active. Add APP_ACCESS_CODE and SESSION_SECRET for shared server storage.");
 });

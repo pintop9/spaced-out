@@ -1,38 +1,38 @@
-# Spaces
+# Spaced Out
 
-**Spaces** keeps shared to-dos and grocery lists in a few calm, focused places: Home, Work, a trip, or any tab you add. Tabs can last indefinitely or expire at the end of the day; expired tabs move to **Past day tabs** and can be restored with their lists intact. The app includes dark mode, priorities, due dates, recurring tasks, a month calendar, `.ics` downloads, an optional private calendar subscription, and a Telegram bot API for list commands and updates.
+**Spaced Out** keeps to-dos and grocery lists in separate spaces. Everyone has an account with a private space of their own; shared spaces are for the whole household, and each item shows who added it. Spaces can last or be put away at midnight (and brought back later). There are priorities, due dates, repeating tasks, a month calendar, `.ics` downloads and a Telegram bot API.
 
-## Run the demo
+## Run it
 
-Requirements: Node.js 20 or newer.
-
-```bash
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000). Demo data is saved in your browser's local storage and stays on that browser.
-
-## Enable shared lists
-
-The built-in server stores shared data in a JSON file. Set both `APP_ACCESS_CODE` and `SESSION_SECRET` to turn on shared mode; everyone who uses that deployment signs in with the same access code. Use a long, random session secret and a separate access code. Set `DATA_DIR` to a persistent disk location when hosting the app.
+Requirements: Node.js 20 or newer, and Postgres with pgvector for accounts.
 
 ```dotenv
 APP_ACCESS_CODE=choose-a-long-private-code
 SESSION_SECRET=replace-with-a-long-random-secret
-DATA_DIR=./data
+DATABASE_URL=postgres://user:password@localhost:5432/spacedout
 ```
 
-The first shared-mode run creates spaces and sample lists in `DATA_DIR/lists.json`. Back up that file to preserve the list. This starter is designed for one server process with persistent disk storage.
+```bash
+npm install && npm start
+```
+
+Open the app and pick **New account**: a name, a password and the access code. The access code only lets someone create an account; it opens no lists.
+
+- A new account gets a private "My space" and joins every shared space.
+- A new space is either **Just me** or **Shared** (everyone who is in Home).
+- Only the person who made a space can delete it. Home can't be deleted.
+
+Without `DATABASE_URL`, or with `USER_ACCOUNTS=off`, there are no accounts: everyone signs in with the access code and sees every space. Lists are then kept in `DATA_DIR/lists.json` when there is no database.
 
 ## Tasks and calendars
 
 Tasks can have due dates, priorities, and repeat rules (daily, weekdays, weekly, or monthly). Completing a recurring task keeps its completed occurrence in history and creates the next occurrence. The month calendar shows due items for the selected space and list type.
 
-Use **Calendar sync** to download an `.ics` snapshot. For an auto-refreshing subscription, set `CALENDAR_FEED_TOKEN` to a long random value and `PUBLIC_APP_URL` to the public HTTPS URL of the deployment. Sign in, copy the private feed link from **Calendar sync**, and add it to a calendar app. The feed is read-only and includes open items with due dates from all spaces.
+Your account button has a calendar download (`.ics`) with your own dates. The subscription link (`CALENDAR_FEED_TOKEN`) works only without accounts, because it holds every space.
 
 ## Connect a Telegram bot
 
-Create a bot with Telegram's [@BotFather](https://t.me/BotFather), deploy Spaces to a public HTTPS host, then set:
+Create a bot with Telegram's [@BotFather](https://t.me/BotFather), deploy Spaced Out to a public HTTPS host, then set:
 
 ```dotenv
 TELEGRAM_BOT_TOKEN=token-from-BotFather
@@ -66,7 +66,7 @@ The webhook is `https://YOUR_HOST/api/telegram`. Telegram requests are verified 
 
 ## API
 
-The website uses the same authenticated JSON API under `/api`: `GET /api/spaces`, `GET /api/items?spaceId=home`, `POST /api/items`, `PATCH /api/items/:id`, and `DELETE /api/items/:id`. In shared mode, API requests use the signed-in session cookie. Telegram webhook events are handled at `POST /api/telegram` and use the bot token to send replies and change notifications.
+The website uses the same authenticated JSON API under `/api`: `GET /api/sync` (your spaces and their items), `GET /api/spaces`, `GET /api/items?spaceId=home`, `POST /api/items`, `PATCH /api/items/:id`, and `DELETE /api/items/:id`. In shared mode, API requests use the signed-in session cookie. Telegram webhook events are handled at `POST /api/telegram` and use the bot token to send replies and change notifications.
 
 ## Project layout
 
@@ -74,7 +74,7 @@ The website uses the same authenticated JSON API under `/api`: `GET /api/spaces`
 - `server.js` — static server, shared-list API, signed session cookie, and Telegram webhook/bot API.
 - `data/lists.json` — created on first shared-mode run; excluded from Git.
 
-The public repository contains starter code only; it does not include Telegram credentials or a deployed app. In demo mode, list data is local to one browser. Telegram integration requires shared mode and a public HTTPS deployment. No license has been selected yet.
+The public repository contains starter code only; it does not include Telegram credentials or a deployed app. Telegram integration requires shared mode and a public HTTPS deployment. No license has been selected yet.
 
 ## Reference
 

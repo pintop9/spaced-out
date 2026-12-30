@@ -25,7 +25,7 @@ function hash32(value) {
 
 function localVector(text) {
   const normalized = String(text || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
-  const tokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  const tokens = normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
   const compact = ` ${tokens.join(" ")} `;
   const vector = new Array(localDimensions).fill(0);
   const bump = (feature, weight) => {
@@ -113,6 +113,8 @@ function rowToItem(row) {
   };
   if (row.completedAt) item.completedAt = new Date(row.completedAt).toISOString();
   if (row.sourceCompletionId) item.sourceCompletionId = row.sourceCompletionId;
+  if (row.createdBy) item.createdBy = row.createdBy;
+  if (row.createdByName) item.createdByName = row.createdByName;
   if (row.similarity !== undefined) item.similarity = Math.round(Number(row.similarity) * 100) / 100;
   return item;
 }
@@ -120,7 +122,8 @@ function rowToItem(row) {
 const itemColumns = `id, space_id AS "spaceId", type, text, category,
   CASE WHEN due_date IS NULL THEN NULL ELSE to_char(due_date, 'YYYY-MM-DD') END AS "dueDate",
   recurrence, priority, done, completed_at AS "completedAt", series_id AS "seriesId",
-  source_completion_id AS "sourceCompletionId", created_at AS "createdAt"`;
+  source_completion_id AS "sourceCompletionId", created_by AS "createdBy",
+  (SELECT u.display_name FROM users u WHERE u.id = created_by) AS "createdByName", created_at AS "createdAt"`;
 
 async function readStoreRows(client) {
   const query = (text, values) => (client || pool).query(text, values);
@@ -159,8 +162,8 @@ async function writeStore(store, client) {
     const vector = priorText.get(item.id) === item.text ? null : await embedText(item.text);
     await query(
       `INSERT INTO items (id, space_id, type, text, category, due_date, recurrence, priority, done,
-         completed_at, series_id, source_completion_id, created_at, embedding)
-       VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, now()), $14::vector)
+         completed_at, series_id, source_completion_id, created_at, embedding, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, now()), $14::vector, $15)
        ON CONFLICT (id) DO UPDATE SET space_id = EXCLUDED.space_id, type = EXCLUDED.type, text = EXCLUDED.text,
          category = EXCLUDED.category, due_date = EXCLUDED.due_date, recurrence = EXCLUDED.recurrence,
          priority = EXCLUDED.priority, done = EXCLUDED.done, completed_at = EXCLUDED.completed_at,
@@ -168,7 +171,7 @@ async function writeStore(store, client) {
          created_at = EXCLUDED.created_at, embedding = COALESCE(EXCLUDED.embedding, items.embedding)`,
       [item.id, item.spaceId, item.type, item.text, item.category || null, item.dueDate || null, item.recurrence || "none",
         Number(item.priority || 4), Boolean(item.done), isoOrNull(item.completedAt), item.seriesId || null,
-        item.sourceCompletionId || null, isoOrNull(item.createdAt), vector ? formatVector(vector) : null],
+        item.sourceCompletionId || null, isoOrNull(item.createdAt), vector ? formatVector(vector) : null, item.createdBy || null],
     );
   }
   const itemIds = (store.items || []).map((item) => item.id);
@@ -268,6 +271,8 @@ export async function initDatabase(seedStore) {
   await pool.query(`ALTER TABLE spaces ADD COLUMN IF NOT EXISTS visibility text NOT NULL DEFAULT 'public'`);
   await pool.query(`ALTER TABLE spaces ADD COLUMN IF NOT EXISTS owner_id text`);
 
+  await pool.query("ALTER TABLE items ADD COLUMN IF NOT EXISTS created_by text REFERENCES users(id) ON DELETE SET NULL");
+
   // Seed from JSON store if DB is empty
   const counts = await pool.query("SELECT (SELECT count(*) FROM spaces) AS spaces, (SELECT count(*) FROM items) AS items");
   const empty = Number(counts.rows[0].spaces) === 0 && Number(counts.rows[0].items) === 0;
@@ -296,16 +301,17 @@ export async function updateStore(mutator) {
   });
 }
 
-export async function searchItems(queryText, spaceId) {
+// spaceIds: only these spaces are searched (null: all of them)
+export async function searchItems(queryText, spaceIds) {
   const vector = await embedText(queryText);
   if (!vector) return [];
   const { rows } = await pool.query(
     `SELECT ${itemColumns.replace('created_at AS "createdAt"', 'created_at AS "createdAt", i.embedding <=> $1::vector AS distance')}
        FROM items i
-      WHERE i.embedding IS NOT NULL AND ($2::text IS NULL OR i.space_id = $2)
+      WHERE i.embedding IS NOT NULL AND ($2::text[] IS NULL OR i.space_id = ANY($2))
       ORDER BY i.embedding <=> $1::vector
       LIMIT 20`,
-    [formatVector(vector), spaceId || null],
+    [formatVector(vector), spaceIds || null],
   );
   return rows.map((row) => rowToItem({ ...row, similarity: 1 - Number(row.distance) })).filter((item) => item.similarity >= minimumSimilarity);
 }
@@ -326,15 +332,28 @@ export async function searchInMemory(store, queryText, spaceId) {
 
 // ── User management ──────────────────────────────────────────────────────────
 
+// A new account gets a private space of its own and joins every shared ("public") space.
 export async function createUser(username, displayName, passwordHash) {
-  const id = randomUUID();
-  const { rows } = await pool.query(
-    `INSERT INTO users (id, username, display_name, password_hash)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, username, display_name AS "displayName"`,
-    [id, username.toLowerCase().trim(), displayName.trim(), passwordHash],
-  );
-  return rows[0];
+  return withTransaction(async (client) => {
+    const { rows } = await client.query(
+      `INSERT INTO users (id, username, display_name, password_hash)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, username, display_name AS "displayName"`,
+      [randomUUID(), username.toLowerCase().trim(), displayName.trim(), passwordHash],
+    );
+    const user = rows[0];
+    const spaceId = randomUUID();
+    await client.query(
+      "INSERT INTO spaces (id, name, icon, color, visibility, owner_id, temporary) VALUES ($1, 'My space', '✦', 'violet', 'private', $2, false)",
+      [spaceId, user.id],
+    );
+    await client.query("INSERT INTO space_members (space_id, user_id, role) VALUES ($1, $2, 'owner')", [spaceId, user.id]);
+    await client.query(
+      "INSERT INTO space_members (space_id, user_id, role) SELECT id, $1, 'member' FROM spaces WHERE visibility = 'public' ON CONFLICT DO NOTHING",
+      [user.id],
+    );
+    return user;
+  });
 }
 
 export async function findUserByUsername(username) {
@@ -364,13 +383,30 @@ export async function getUserCount() {
 export async function getUserSpaces(userId) {
   const { rows } = await pool.query(
     `SELECT s.id, s.name, s.icon, s.color, s.visibility, s.temporary,
-       s.expires_at AS "expiresAt", s.created_at AS "createdAt", sm.role
+       s.expires_at AS "expiresAt", s.created_at AS "createdAt", sm.role,
+       (s.id <> 'home' AND (s.owner_id = $1 OR (s.owner_id IS NULL AND s.visibility = 'public'))) AS "canDelete",
+       ARRAY(SELECT u.display_name FROM space_members m JOIN users u ON u.id = m.user_id
+             WHERE m.space_id = s.id ORDER BY m.joined_at, u.id) AS members
      FROM spaces s
      JOIN space_members sm ON sm.space_id = s.id AND sm.user_id = $1
      ORDER BY s.created_at, s.id`,
     [userId],
   );
-  return rows.map(rowToSpace);
+  return rows.map((row) => ({ ...rowToSpace(row), canDelete: row.canDelete, members: row.members }));
+}
+
+// The spaces of one account and what is in them, in one go (the app asks for this every few seconds)
+export async function getUserStore(userId) {
+  const spaces = await getUserSpaces(userId);
+  const { rows } = await pool.query(
+    `SELECT ${itemColumns} FROM items WHERE space_id = ANY($1::text[]) ORDER BY created_at, id`,
+    [spaces.map((space) => space.id)],
+  );
+  return { spaces, items: rows.map(rowToItem) };
+}
+
+export async function deleteSpace(spaceId) {
+  await pool.query("DELETE FROM spaces WHERE id = $1 AND id <> 'home'", [spaceId]);
 }
 
 export async function userCanAccessSpace(userId, spaceId) {
@@ -385,7 +421,7 @@ export async function addSpaceMember(spaceId, userId, role = "member") {
   await pool.query(
     `INSERT INTO space_members (space_id, user_id, role)
      VALUES ($1, $2, $3)
-     ON CONFLICT (space_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+     ON CONFLICT (space_id, user_id) DO NOTHING`,
     [spaceId, userId, role],
   );
 }
@@ -406,43 +442,24 @@ export async function getSpaceMembers(spaceId) {
   return rows;
 }
 
+// A shared ("public") space is for the whole household: everyone who is in Home.
 export async function createSpaceWithOwner(name, icon, color, visibility, ownerId, expiresAt) {
-  const id = randomUUID();
-  const { rows } = await pool.query(
-    `INSERT INTO spaces (id, name, icon, color, visibility, owner_id, temporary, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)
-     RETURNING id, name, icon, color, visibility, temporary, expires_at AS "expiresAt", created_at AS "createdAt"`,
-    [id, name, icon || "✦", color || "lilac", visibility || "private", ownerId, Boolean(expiresAt), expiresAt || null],
-  );
-  await addSpaceMember(id, ownerId, "owner");
-  return rowToSpace(rows[0]);
-}
-
-export async function getPublicSpaces(userId) {
-  const { rows } = await pool.query(
-    `SELECT s.id, s.name, s.icon, s.color, s.visibility,
-       COUNT(sm2.user_id)::int AS "memberCount"
-     FROM spaces s
-     LEFT JOIN space_members sm2 ON sm2.space_id = s.id
-     WHERE s.visibility = 'public'
-       AND NOT EXISTS (
-         SELECT 1 FROM space_members sm WHERE sm.space_id = s.id AND sm.user_id = $1
-       )
-     GROUP BY s.id
-     ORDER BY s.name`,
-    [userId],
-  );
-  return rows.map((row) => ({ ...rowToSpace(row), memberCount: row.memberCount }));
-}
-
-export async function joinPublicSpace(spaceId, userId) {
-  const { rows } = await pool.query(
-    "SELECT id, visibility FROM spaces WHERE id = $1",
-    [spaceId],
-  );
-  if (!rows.length) throw Object.assign(new Error("Space not found."), { status: 404 });
-  if (rows[0].visibility !== "public") throw Object.assign(new Error("This space is private."), { status: 403 });
-  await addSpaceMember(spaceId, userId, "member");
+  return withTransaction(async (client) => {
+    const { rows } = await client.query(
+      `INSERT INTO spaces (id, name, icon, color, visibility, owner_id, temporary, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz) RETURNING id`,
+      [randomUUID(), name, icon || "✦", color || "lilac", visibility || "private", ownerId, Boolean(expiresAt), expiresAt || null],
+    );
+    const id = rows[0].id;
+    await client.query("INSERT INTO space_members (space_id, user_id, role) VALUES ($1, $2, 'owner')", [id, ownerId]);
+    if (visibility === "public") {
+      await client.query(
+        "INSERT INTO space_members (space_id, user_id, role) SELECT $1, user_id, 'member' FROM space_members WHERE space_id = 'home' ON CONFLICT DO NOTHING",
+        [id],
+      );
+    }
+    return id;
+  });
 }
 
 // ── Invites ───────────────────────────────────────────────────────────────────
